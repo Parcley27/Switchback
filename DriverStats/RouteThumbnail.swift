@@ -26,13 +26,22 @@ final class RouteSnapshotCache {
         return dir
     }()
 
-    func image(for key: String) -> UIImage? {
-        if let hit = memory.object(forKey: key as NSString) { return hit }
+    // Memory-only check — zero I/O, safe to call from SwiftUI body.
+    func memoryImage(for key: String) -> UIImage? {
+        memory.object(forKey: key as NSString)
+    }
+
+    // Disk-only check — does file I/O, call from a background context.
+    func diskImage(for key: String) -> UIImage? {
         guard let url = diskURL(for: key),
               let data = try? Data(contentsOf: url),
               let img = UIImage(data: data) else { return nil }
         memory.setObject(img, forKey: key as NSString)
         return img
+    }
+
+    func image(for key: String) -> UIImage? {
+        memoryImage(for: key) ?? diskImage(for: key)
     }
 
     func store(_ image: UIImage, for key: String) {
@@ -179,8 +188,11 @@ struct RouteThumbnailView: View {
     }
 
     var body: some View {
+        // Check the memory cache synchronously so cached images appear on the
+        // first render pass — no spinner flash even after List cell recycling.
+        let displayImage = image ?? RouteSnapshotCache.shared.memoryImage(for: cacheKey)
         Group {
-            if let img = image {
+            if let img = displayImage {
                 Image(uiImage: img)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
@@ -195,9 +207,13 @@ struct RouteThumbnailView: View {
         }
         .task(id: cacheKey) {
             guard session.totalDistanceM > 0 else { return }
+            // Check full cache (memory then disk). Memory was already displayed
+            // synchronously above, but we still need to set @State so future
+            // renders bypass the body-level lookup.
             if let cached = RouteSnapshotCache.shared.image(for: cacheKey) {
                 image = cached; return
             }
+            // Generate a new snapshot.
             let lats  = session.routeLatitudes
             let lons  = session.routeLongitudes
             guard lats.count >= 2, lats.count == lons.count else { return }
@@ -238,8 +254,9 @@ struct TripThumbnailView: View {
     }
 
     var body: some View {
+        let displayImage = image ?? RouteSnapshotCache.shared.memoryImage(for: cacheKey)
         Group {
-            if let img = image {
+            if let img = displayImage {
                 Image(uiImage: img)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
