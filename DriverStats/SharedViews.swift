@@ -308,10 +308,10 @@ struct GravityBubble: View {
             context.fill(dotPath, with: .color(dotColor.opacity(0.18)))
             context.stroke(dotPath, with: .color(dotColor), style: StrokeStyle(lineWidth: 1.8))
         }
-        .overlay(alignment: .top)     { Text(isFelt ? "fwd" : "accel").font(.system(size: 9)).foregroundStyle(.tertiary).padding(.top, 6) }
-        .overlay(alignment: .bottom)  { Text(isFelt ? "back" : "brake").font(.system(size: 9)).foregroundStyle(.tertiary).padding(.bottom, 6) }
-        .overlay(alignment: .trailing){ Text("R").font(.system(size: 9)).foregroundStyle(.tertiary).padding(.trailing, 4) }
-        .overlay(alignment: .leading) { Text("L").font(.system(size: 9)).foregroundStyle(.tertiary).padding(.leading, 4) }
+        .overlay(alignment: .top)     { Text(isFelt ? "brake" : "accel").font(.system(size: 9)).foregroundStyle(.tertiary).padding(.top, 6) }
+        .overlay(alignment: .bottom)  { Text(isFelt ? "accel" : "brake").font(.system(size: 9)).foregroundStyle(.tertiary).padding(.bottom, 6) }
+        .overlay(alignment: .trailing){ Text(isFelt ? "L" : "R").font(.system(size: 9)).foregroundStyle(.tertiary).padding(.trailing, 4) }
+        .overlay(alignment: .leading) { Text(isFelt ? "R" : "L").font(.system(size: 9)).foregroundStyle(.tertiary).padding(.leading, 4) }
         .frame(width: size, height: size)
     }
 }
@@ -332,6 +332,7 @@ struct GGDiagram: View {
     var showTrail: Bool = false
     var current: GGPoint? = nil
     var isFelt: Bool = false
+    var hardThreshold: Double? = nil
 
     var body: some View {
         let hull = showEnvelope ? Self.convexHull(points) : []
@@ -348,6 +349,14 @@ struct GGDiagram: View {
                 var ring = Path()
                 ring.addEllipse(in: CGRect(x: r - rr, y: r - rr, width: rr * 2, height: rr * 2))
                 context.stroke(ring, with: .color(Color(.separator)), style: StrokeStyle(lineWidth: 1))
+            }
+
+            if let threshold = hardThreshold {
+                let tr = cm * CGFloat(threshold / gmax)
+                var threshRing = Path()
+                threshRing.addEllipse(in: CGRect(x: r - tr, y: r - tr, width: tr * 2, height: tr * 2))
+                context.stroke(threshRing, with: .color(Color.orange.opacity(0.6)),
+                               style: StrokeStyle(lineWidth: 1.4, dash: [4, 3]))
             }
 
             for f: Double in [0.5, 1.0] {
@@ -408,10 +417,10 @@ struct GGDiagram: View {
                 context.fill(inner, with: .color(Color.accentColor))
             }
         }
-        .overlay(alignment: .top)     { Text(isFelt ? "fwd" : "accel").font(.system(size: 8.5)).foregroundStyle(.tertiary).padding(.top, 4) }
-        .overlay(alignment: .bottom)  { Text(isFelt ? "back" : "brake").font(.system(size: 8.5)).foregroundStyle(.tertiary).padding(.bottom, 4) }
-        .overlay(alignment: .trailing){ Text("right").font(.system(size: 8.5)).foregroundStyle(.tertiary).padding(.trailing, 4) }
-        .overlay(alignment: .leading) { Text("left").font(.system(size: 8.5)).foregroundStyle(.tertiary).padding(.leading, 4) }
+        .overlay(alignment: .top)     { Text(isFelt ? "brake" : "accel").font(.system(size: 8.5)).foregroundStyle(.tertiary).padding(.top, 4) }
+        .overlay(alignment: .bottom)  { Text(isFelt ? "accel" : "brake").font(.system(size: 8.5)).foregroundStyle(.tertiary).padding(.bottom, 4) }
+        .overlay(alignment: .trailing){ Text(isFelt ? "left" : "right").font(.system(size: 8.5)).foregroundStyle(.tertiary).padding(.trailing, 4) }
+        .overlay(alignment: .leading) { Text(isFelt ? "right" : "left").font(.system(size: 8.5)).foregroundStyle(.tertiary).padding(.leading, 4) }
         .frame(width: size, height: size)
     }
 

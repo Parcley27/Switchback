@@ -124,7 +124,8 @@ struct TrackingView: View {
                         size: diagramSize,
                         showTrail: true,
                         current: ggCurrent,
-                        isFelt: feltDirection
+                        isFelt: feltDirection,
+                        hardThreshold: motion.hardThresholdG
                     )
                     .frame(maxWidth: .infinity)
 

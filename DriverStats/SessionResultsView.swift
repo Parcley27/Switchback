@@ -246,6 +246,8 @@ private struct DriveSessionContent: View {
     var rawLat: [Float] = []
     var driveMode: DriveMode = .normal
 
+    @AppStorage("ds.feltDirection") private var feltDirection: Bool = false
+
     @State private var showingFullscreenMap = false
     @State private var scrubFraction: Double? = nil
 
@@ -259,16 +261,23 @@ private struct DriveSessionContent: View {
         return track[idx].coordinate
     }
 
-    // Full scatter when available; fall back to 4 axis-peak markers for stored sessions
+    // Full scatter when available; fall back to 4 axis-peak markers for stored sessions.
+    // Coordinates are in motion space; negate both axes for felt-direction display.
     private var ggPoints: [GGPoint] {
-        if !ggSamples.isEmpty { return ggSamples }
-        guard stats.peakNetAccel > 0 else { return [] }
-        return [
-            GGPoint(lat: 0,               fwd: stats.peakForward,  isPeak: true),
-            GGPoint(lat: 0,               fwd: stats.peakBraking,  isPeak: true),
-            GGPoint(lat: stats.peakRight,  fwd: 0,                 isPeak: true),
-            GGPoint(lat: stats.peakLeft,   fwd: 0,                 isPeak: true),
-        ]
+        let raw: [GGPoint]
+        if !ggSamples.isEmpty {
+            raw = ggSamples
+        } else {
+            guard stats.peakNetAccel > 0 else { return [] }
+            raw = [
+                GGPoint(lat: 0,               fwd: stats.peakForward,  isPeak: true),
+                GGPoint(lat: 0,               fwd: stats.peakBraking,  isPeak: true),
+                GGPoint(lat: stats.peakRight,  fwd: 0,                 isPeak: true),
+                GGPoint(lat: stats.peakLeft,   fwd: 0,                 isPeak: true),
+            ]
+        }
+        guard feltDirection else { return raw }
+        return raw.map { GGPoint(lat: -$0.lat, fwd: -$0.fwd, isPeak: $0.isPeak) }
     }
 
     var body: some View {
@@ -475,7 +484,8 @@ private struct DriveSessionContent: View {
             if !ggPoints.isEmpty {
                 Section {
                     HStack { Spacer()
-                        GGDiagram(points: ggPoints, gmax: gmax, size: 200, showEnvelope: true)
+                        GGDiagram(points: ggPoints, gmax: gmax, size: 200, showEnvelope: true,
+                                  isFelt: feltDirection, hardThreshold: stats.hardThresholdG)
                     Spacer() }
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
