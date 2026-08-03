@@ -127,6 +127,12 @@ final class StatsCache {
         return "v1:\(sessions.count):\(Int(latest))"
     }
 
+    // Instant memory-only check — no disk I/O, safe to call from SwiftUI body.
+    func memoryLoad(key: String) -> CachedStats? {
+        guard memKey == key else { return nil }
+        return memStats
+    }
+
     func load(key: String) -> CachedStats? {
         if memKey == key, let s = memStats { return s }
         guard let url = fileURL,

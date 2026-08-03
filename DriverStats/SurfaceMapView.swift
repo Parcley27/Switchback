@@ -6,11 +6,27 @@
 import MapKit
 import SwiftUI
 
-// MARK: - Pre-computed per-session roughness data
+// MARK: - Pre-extracted surface event data
 
-private struct SessionRoughnessData: Sendable {
-    let coords: [CLLocationCoordinate2D]
-    let roughness: [Float]   // one value per coord; 0 = no event nearby, >0 = g-force
+private struct SurfaceDot: Sendable {
+    let mapPoint: MKMapPoint
+    let gForce: Double
+}
+
+private struct SessionSurfaceData: Sendable {
+    let routeCoords: [CLLocationCoordinate2D]
+    let dots: [SurfaceDot]
+}
+
+// MARK: - Simple in-memory cache (survives mode-switches within a session)
+
+private final class SurfaceDataCache {
+    static let shared = SurfaceDataCache()
+    private init() {}
+    private var cachedKey: Int = 0
+    private var cachedData: [SessionSurfaceData] = []
+    func get(for key: Int) -> [SessionSurfaceData]? { cachedKey == key ? cachedData : nil }
+    func set(_ data: [SessionSurfaceData], for key: Int) { cachedKey = key; cachedData = data }
 }
 
 // MARK: - Top-level SwiftUI wrapper
@@ -18,61 +34,59 @@ private struct SessionRoughnessData: Sendable {
 struct SurfaceMapView: View {
     let sessions: [DriveSession]
 
-    @State private var polylineData: [SessionRoughnessData] = []
+    @State private var surfaceData: [SessionSurfaceData] = []
 
-    // Cheap scalar signature: changes when surface events are recomputed or routes change
     private var sessionsSignature: Int {
-        sessions.reduce(0) { acc, s in
-            acc &+ s.surfaceEventCount &+ Int(s.totalDistanceM)
-        }
+        sessions.reduce(0) { acc, s in acc &+ s.surfaceEventCount &+ Int(s.totalDistanceM) }
     }
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            SurfaceMapRepresentable(polylineData: polylineData)
-
+            SurfaceMapRepresentable(surfaceData: surfaceData)
             legendPanel
         }
         .task(id: sessionsSignature) {
-            // Extract SwiftData objects on the main actor into plain Sendable types
-            let sources: [(lats: [Double], lons: [Double],
-                           eLats: [Double], eLons: [Double], eGs: [Double])] = sessions.map { s in
-                let lats  = s.routeLatitudes
-                let lons  = s.routeLongitudes
-                let evts  = s.peakEventsRestored.filter { $0.type == .surface }
-                let eLats = evts.map { $0.coordinate.latitude }
-                let eLons = evts.map { $0.coordinate.longitude }
-                let eGs   = evts.map { Double($0.formatted.components(separatedBy: " ").first ?? "0") ?? 0 }
-                return (lats, lons, eLats, eLons, eGs)
+            let sig = sessionsSignature
+            if let cached = SurfaceDataCache.shared.get(for: sig) {
+                surfaceData = cached
+                return
             }
 
-            // Heavy computation on a background thread
-            let built: [SessionRoughnessData] = await Task.detached(priority: .userInitiated) {
-                let searchDeg = 80.0 / 111_000.0  // ~80 m search radius in degrees
-                return sources.compactMap { src -> SessionRoughnessData? in
+            // Extract SwiftData objects on the main actor into plain Sendable values
+            let sources: [(lats: [Double], lons: [Double],
+                           eLats: [Double], eLons: [Double], eGs: [Double])] = sessions.map { s in
+                let lats = s.routeLatitudes
+                let lons = s.routeLongitudes
+                let evts = s.peakEventsRestored.filter { $0.type == .surface }
+                return (
+                    lats, lons,
+                    evts.map { $0.coordinate.latitude },
+                    evts.map { $0.coordinate.longitude },
+                    evts.map { Double($0.formatted.components(separatedBy: " ").first ?? "0") ?? 0 }
+                )
+            }
+
+            // Background prep — no proximity search, just convert coordinates
+            let built: [SessionSurfaceData] = await Task.detached(priority: .userInitiated) {
+                sources.compactMap { src -> SessionSurfaceData? in
                     guard src.lats.count >= 2, src.lats.count == src.lons.count else { return nil }
-                    let step = max(1, src.lats.count / 250)
-                    var coords   = [CLLocationCoordinate2D]()
-                    var roughness = [Float]()
-                    for i in stride(from: 0, to: src.lats.count, by: step) {
-                        let lat = src.lats[i], lon = src.lons[i]
-                        coords.append(CLLocationCoordinate2D(latitude: lat, longitude: lon))
-                        // Find the worst surface event within the search radius
-                        var maxG = 0.0
-                        for j in 0..<src.eLats.count {
-                            let dlat = lat - src.eLats[j]
-                            let dlon = lon - src.eLons[j]
-                            if abs(dlat) < searchDeg && abs(dlon) < searchDeg {
-                                maxG = max(maxG, src.eGs[j])
-                            }
-                        }
-                        roughness.append(Float(maxG))
+                    let step = max(1, src.lats.count / 300)
+                    let coords = stride(from: 0, to: src.lats.count, by: step).map {
+                        CLLocationCoordinate2D(latitude: src.lats[$0], longitude: src.lons[$0])
                     }
-                    return SessionRoughnessData(coords: coords, roughness: roughness)
+                    let dots = (0..<src.eLats.count).map { i in
+                        SurfaceDot(
+                            mapPoint: MKMapPoint(CLLocationCoordinate2D(latitude:  src.eLats[i],
+                                                                        longitude: src.eLons[i])),
+                            gForce: src.eGs[i]
+                        )
+                    }
+                    return SessionSurfaceData(routeCoords: coords, dots: dots)
                 }
             }.value
 
-            polylineData = built
+            SurfaceDataCache.shared.set(built, for: sig)
+            surfaceData = built
         }
     }
 
@@ -80,14 +94,14 @@ struct SurfaceMapView: View {
 
     private var legendPanel: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Road Roughness")
+            Text("Road Surface Events")
                 .font(.caption2).fontWeight(.semibold)
                 .foregroundStyle(.secondary)
             HStack(spacing: 6) {
-                legendSwatch(.systemBlue,   "Smooth / no data")
-                legendSwatch(.systemYellow, "Mild")
-                legendSwatch(.systemOrange, "Moderate")
-                legendSwatch(.systemRed,    "Severe")
+                legendDot(.systemGreen,  "Mild")
+                legendDot(.systemYellow, "Moderate")
+                legendDot(.systemOrange, "Severe")
+                legendDot(.systemRed,    "Extreme")
             }
         }
         .padding(12)
@@ -96,11 +110,11 @@ struct SurfaceMapView: View {
         .padding(.bottom, 20)
     }
 
-    private func legendSwatch(_ color: UIColor, _ label: String) -> some View {
+    private func legendDot(_ color: UIColor, _ label: String) -> some View {
         HStack(spacing: 4) {
-            Capsule()
+            Circle()
                 .fill(Color(color))
-                .frame(width: 18, height: 5)
+                .frame(width: 10, height: 10)
             Text(label)
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
@@ -111,7 +125,7 @@ struct SurfaceMapView: View {
 // MARK: - UIViewRepresentable
 
 private struct SurfaceMapRepresentable: UIViewRepresentable {
-    let polylineData: [SessionRoughnessData]
+    let surfaceData: [SessionSurfaceData]
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -123,30 +137,36 @@ private struct SurfaceMapRepresentable: UIViewRepresentable {
     }
 
     func updateUIView(_ map: MKMapView, context: Context) {
-        context.coordinator.update(map: map, polylineData: polylineData)
+        context.coordinator.update(map: map, surfaceData: surfaceData)
     }
 
     // MARK: - Coordinator
 
     final class Coordinator: NSObject, MKMapViewDelegate {
-        private var lastCount = -1
-        // polyline object ID → roughness array for that polyline
-        private var roughnessForPolyline: [ObjectIdentifier: [Float]] = [:]
+        private var lastSig = -1
 
-        func update(map: MKMapView, polylineData: [SessionRoughnessData]) {
-            guard polylineData.count != lastCount else { return }
-            lastCount = polylineData.count
+        func update(map: MKMapView, surfaceData: [SessionSurfaceData]) {
+            let sig = surfaceData.reduce(0) { $0 + $1.routeCoords.count + $1.dots.count }
+            guard sig != lastSig else { return }
+            lastSig = sig
 
             map.removeOverlays(map.overlays)
-            roughnessForPolyline.removeAll()
 
             var unionRect = MKMapRect.null
-            for data in polylineData {
-                guard data.coords.count >= 2 else { continue }
-                let poly = MKPolyline(coordinates: data.coords, count: data.coords.count)
-                roughnessForPolyline[ObjectIdentifier(poly)] = data.roughness
+            var allDots: [SurfaceDot] = []
+
+            for data in surfaceData {
+                guard data.routeCoords.count >= 2 else { continue }
+                let poly = MKPolyline(coordinates: data.routeCoords, count: data.routeCoords.count)
                 map.addOverlay(poly, level: .aboveRoads)
                 unionRect = unionRect.union(poly.boundingMapRect)
+                allDots.append(contentsOf: data.dots)
+            }
+
+            if !allDots.isEmpty {
+                let dotsOverlay = SurfaceDotsOverlay(dots: allDots)
+                map.addOverlay(dotsOverlay, level: .aboveRoads)
+                if unionRect.isNull { unionRect = dotsOverlay.boundingMapRect }
             }
 
             guard !unionRect.isNull else { return }
@@ -158,45 +178,69 @@ private struct SurfaceMapRepresentable: UIViewRepresentable {
         }
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
-            guard let polyline = overlay as? MKPolyline else {
-                return MKOverlayRenderer(overlay: overlay)
-            }
-
-            let roughness = roughnessForPolyline[ObjectIdentifier(polyline)] ?? []
-            let hasEvents = roughness.contains { $0 > 0.01 }
-
-            guard hasEvents else {
-                // Pure smooth route: single flat colour is much cheaper to render than gradient
-                let r = MKPolylineRenderer(polyline: polyline)
-                r.strokeColor = UIColor.systemBlue.withAlphaComponent(0.45)
-                r.lineWidth   = 4
+            if let poly = overlay as? MKPolyline {
+                let r = MKPolylineRenderer(polyline: poly)
+                r.strokeColor = UIColor.systemBlue.withAlphaComponent(0.35)
+                r.lineWidth   = 3
                 r.lineCap     = .round
                 return r
             }
-
-            let renderer = MKGradientPolylineRenderer(polyline: polyline)
-            renderer.lineWidth  = 5
-            renderer.lineCap    = .round
-            renderer.lineJoin   = .round
-
-            var colors    = [UIColor]()
-            var locations = [CGFloat]()
-            for i in 0..<polyline.pointCount {
-                locations.append(CGFloat(polyline.location(atPointIndex: i)))
-                let g = i < roughness.count ? Double(roughness[i]) : 0
-                colors.append(roughnessColor(g))
+            if let dotsOverlay = overlay as? SurfaceDotsOverlay {
+                return SurfaceDotsRenderer(overlay: dotsOverlay)
             }
-            renderer.setColors(colors, locations: locations)
-            return renderer
+            return MKOverlayRenderer(overlay: overlay)
         }
+    }
+}
 
-        // No event / smooth → blue; mild → yellow; moderate → orange; severe → red
-        private func roughnessColor(_ g: Double) -> UIColor {
-            if g < 0.05  { return UIColor.systemBlue.withAlphaComponent(0.45) }
-            if g < 0.40  { return UIColor.systemGreen.withAlphaComponent(0.85) }
-            if g < 0.55  { return UIColor.systemYellow.withAlphaComponent(0.90) }
-            if g < 0.70  { return UIColor.systemOrange.withAlphaComponent(0.90) }
-            return          UIColor.systemRed.withAlphaComponent(0.90)
+// MARK: - Custom overlay: all event dots in a single renderer
+
+private final class SurfaceDotsOverlay: NSObject, MKOverlay {
+    let dots: [SurfaceDot]
+    let coordinate: CLLocationCoordinate2D
+    let boundingMapRect: MKMapRect
+
+    init(dots: [SurfaceDot]) {
+        self.dots = dots
+        var rect = MKMapRect.null
+        for dot in dots {
+            rect = rect.union(MKMapRect(x: dot.mapPoint.x, y: dot.mapPoint.y, width: 1, height: 1))
         }
+        // Small padding so dots at the edge of the bounding rect still get rendered
+        let padded = rect.isNull ? MKMapRect.world : rect.insetBy(dx: -1_000, dy: -1_000)
+        boundingMapRect = padded
+        coordinate = MKMapPoint(x: padded.midX, y: padded.midY).coordinate
+        super.init()
+    }
+}
+
+private final class SurfaceDotsRenderer: MKOverlayRenderer {
+    override func canDraw(_ mapRect: MKMapRect, zoomScale: MKZoomScale) -> Bool {
+        (overlay as? SurfaceDotsOverlay).map { !$0.dots.isEmpty } ?? false
+    }
+
+    override func draw(_ mapRect: MKMapRect, zoomScale: MKZoomScale, in context: CGContext) {
+        guard let ov = overlay as? SurfaceDotsOverlay else { return }
+
+        // 7-point screen radius expressed in renderer coordinate space
+        let radius = CGFloat(7.0 / zoomScale)
+
+        // Expand the tile rect so a dot whose centre is just outside still draws its edge
+        let tileRect = rect(for: mapRect).insetBy(dx: -radius, dy: -radius)
+
+        for dot in ov.dots {
+            let p = point(for: dot.mapPoint)
+            guard tileRect.contains(p) else { continue }
+            context.setFillColor(dotColor(dot.gForce).cgColor)
+            context.fillEllipse(in: CGRect(x: p.x - radius, y: p.y - radius,
+                                           width: radius * 2, height: radius * 2))
+        }
+    }
+
+    private func dotColor(_ g: Double) -> UIColor {
+        if g < 0.40 { return UIColor.systemGreen.withAlphaComponent(0.85) }
+        if g < 0.55 { return UIColor.systemYellow.withAlphaComponent(0.90) }
+        if g < 0.70 { return UIColor.systemOrange.withAlphaComponent(0.90) }
+        return          UIColor.systemRed.withAlphaComponent(0.90)
     }
 }

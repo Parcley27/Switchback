@@ -304,19 +304,23 @@ private struct HistoryListContent: View {
     private var driveGroups: [DriveGroup] {
         let cal = Calendar.current
         let now = Date()
-        let weekCutoff = cal.date(byAdding: .day, value: -7, to: now) ?? now
-        let monthCutoff = cal.date(byAdding: .month, value: -1, to: now) ?? now
+        // Pre-compute boundaries once — avoids repeated Calendar calls per session
+        let todayStart     = cal.startOfDay(for: now)
+        let yesterdayStart = cal.date(byAdding: .day,   value: -1, to: todayStart) ?? todayStart
+        let weekCutoff     = cal.date(byAdding: .day,   value: -7, to: now) ?? now
+        let monthCutoff    = cal.date(byAdding: .month, value: -1, to: now) ?? now
         var today: [DriveSession] = []
         var yesterday: [DriveSession] = []
         var thisWeek: [DriveSession] = []
         var thisMonth: [DriveSession] = []
         var older: [DriveSession] = []
         for session in filteredSessions {
-            if cal.isDateInToday(session.startDate)        { today.append(session) }
-            else if cal.isDateInYesterday(session.startDate) { yesterday.append(session) }
-            else if session.startDate >= weekCutoff          { thisWeek.append(session) }
-            else if session.startDate >= monthCutoff         { thisMonth.append(session) }
-            else                                             { older.append(session) }
+            let d = session.startDate
+            if d >= todayStart          { today.append(session) }
+            else if d >= yesterdayStart { yesterday.append(session) }
+            else if d >= weekCutoff     { thisWeek.append(session) }
+            else if d >= monthCutoff    { thisMonth.append(session) }
+            else                        { older.append(session) }
         }
         var groups: [DriveGroup] = []
         if !today.isEmpty     { groups.append(DriveGroup(header: "Today",      sessions: today)) }
@@ -510,35 +514,17 @@ private struct HistoryListContent: View {
 private struct HistoryStatsHeader: View, Equatable {
     let sessions: [DriveSession]
 
+    // Async-loaded state — persists across re-renders when Equatable check passes.
+    @State private var loadedStats: CachedStats? = nil
+    @State private var weeklyKm: Double = 0
+    @State private var weeklyTrend: [DriveSession] = []
+
     static func == (lhs: HistoryStatsHeader, rhs: HistoryStatsHeader) -> Bool {
         guard lhs.sessions.count == rhs.sessions.count else { return false }
         return zip(lhs.sessions, rhs.sessions).allSatisfy { $0 === $1 }
     }
 
-    // MARK: Cache
-
     private var statsKey: String { StatsCache.key(for: sessions) }
-
-    private var stats: CachedStats {
-        if let cached = StatsCache.shared.load(key: statsKey) { return cached }
-        let built = CachedStats.build(from: sessions)
-        StatsCache.shared.save(built, key: statsKey)
-        return built
-    }
-
-    // Computed live — time-relative, stale if cached across day boundaries
-    private var thisWeekKm: Double {
-        let cutoff = Calendar.current.date(byAdding: .day, value: -7, to: Date()) ?? Date()
-        return sessions.filter { $0.startDate > cutoff }.reduce(0) { $0 + $1.totalDistanceM } / 1000
-    }
-
-    // Normal drives from the last 7 days, chronological — drives not scored aren't in the trend
-    private var weeklyNormalTrend: [DriveSession] {
-        let cutoff = Calendar.current.date(byAdding: .day, value: -7, to: Date()) ?? Date()
-        return sessions
-            .filter { $0.driveMode == .normal && $0.startDate >= cutoff }
-            .sorted { $0.startDate < $1.startDate }
-    }
 
     var body: some View {
         VStack(spacing: 18) {
@@ -553,58 +539,105 @@ private struct HistoryStatsHeader: View, Equatable {
             }
             .buttonStyle(.plain)
 
-            LazyVGrid(
-                columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3),
-                spacing: 10
-            ) {
-                StatCell(label: "Avg score",
-                         value: String(format: "%.0f", stats.avgScore),
-                         accent: true)
-                StatCell(label: "Best peak",
-                         value: String(format: "%.2f", stats.bestPeakNet),
-                         unit: "g")
-                StatCell(label: "All drives",
-                         value: "\(sessions.count)")
-                StatCell(label: "This week",
-                         value: String(format: "%.0f", thisWeekKm),
-                         unit: "km")
-                StatCell(label: "Total dist",
-                         value: String(format: "%.0f", stats.totalDistanceM / 1000),
-                         unit: "km")
-                StatCell(label: "Total time",
-                         value: formatTotalDrivingTime(stats.totalDurationSeconds))
-            }
+            if let stats = loadedStats {
+                LazyVGrid(
+                    columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3),
+                    spacing: 10
+                ) {
+                    StatCell(label: "Avg score",
+                             value: String(format: "%.0f", stats.avgScore),
+                             accent: true)
+                    StatCell(label: "Best peak",
+                             value: String(format: "%.2f", stats.bestPeakNet),
+                             unit: "g")
+                    StatCell(label: "All drives",
+                             value: "\(sessions.count)")
+                    StatCell(label: "This week",
+                             value: String(format: "%.0f", weeklyKm),
+                             unit: "km")
+                    StatCell(label: "Total dist",
+                             value: String(format: "%.0f", stats.totalDistanceM / 1000),
+                             unit: "km")
+                    StatCell(label: "Total time",
+                             value: formatTotalDrivingTime(stats.totalDurationSeconds))
+                }
 
-            if weeklyNormalTrend.count >= 3 {
-                CardSection("Smoothness trend",
-                            note: "last 7 days",
-                            innerPadding: 12) {
-                    Chart {
-                        ForEach(Array(weeklyNormalTrend.enumerated()), id: \.offset) { i, session in
-                            AreaMark(x: .value("Drive", i + 1), y: .value("Score", session.smoothnessScore))
-                                .foregroundStyle(Color.accentColor.opacity(0.12))
-                            LineMark(x: .value("Drive", i + 1), y: .value("Score", session.smoothnessScore))
-                                .foregroundStyle(Color.accentColor)
-                                .lineStyle(StrokeStyle(lineWidth: 1.6))
+                if weeklyTrend.count >= 3 {
+                    CardSection("Smoothness trend",
+                                note: "last 7 days",
+                                innerPadding: 12) {
+                        Chart {
+                            ForEach(Array(weeklyTrend.enumerated()), id: \.offset) { i, session in
+                                AreaMark(x: .value("Drive", i + 1), y: .value("Score", session.smoothnessScore))
+                                    .foregroundStyle(Color.accentColor.opacity(0.12))
+                                LineMark(x: .value("Drive", i + 1), y: .value("Score", session.smoothnessScore))
+                                    .foregroundStyle(Color.accentColor)
+                                    .lineStyle(StrokeStyle(lineWidth: 1.6))
+                            }
                         }
-                    }
-                    .chartYScale(domain: 0...100)
-                    .chartYAxis {
-                        AxisMarks(values: [0, 50, 100]) {
-                            AxisGridLine()
-                            AxisValueLabel()
+                        .chartYScale(domain: 0...100)
+                        .chartYAxis {
+                            AxisMarks(values: [0, 50, 100]) {
+                                AxisGridLine()
+                                AxisValueLabel()
+                            }
                         }
-                    }
-                    .chartXAxis {
-                        AxisMarks(values: .automatic(desiredCount: min(weeklyNormalTrend.count, 8))) {
-                            AxisGridLine()
-                            AxisValueLabel()
+                        .chartXAxis {
+                            AxisMarks(values: .automatic(desiredCount: min(weeklyTrend.count, 8))) {
+                                AxisGridLine()
+                                AxisValueLabel()
+                            }
                         }
+                        .frame(height: 90)
                     }
-                    .frame(height: 90)
+                }
+            } else {
+                // Skeleton shown for < 1 render cycle on memory-cache hit, slightly longer on cold launch
+                LazyVGrid(
+                    columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3),
+                    spacing: 10
+                ) {
+                    ForEach(0..<6, id: \.self) { _ in
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color(.secondarySystemGroupedBackground))
+                            .frame(height: 68)
+                    }
                 }
             }
         }
+        .task(id: statsKey) {
+            await loadStatsAsync()
+        }
+    }
+
+    private func loadStatsAsync() async {
+        let key = statsKey
+        // Memory-only check: zero I/O, renders instantly for warm cache
+        if let fast = StatsCache.shared.memoryLoad(key: key) {
+            loadedStats = fast
+            updateWeekly()
+            return
+        }
+        // Memory miss: yield once so the skeleton frame renders before disk/compute work
+        await Task.yield()
+        let result: CachedStats
+        if let onDisk = StatsCache.shared.load(key: key) {
+            result = onDisk
+        } else {
+            result = CachedStats.build(from: sessions)
+            StatsCache.shared.save(result, key: key)
+        }
+        loadedStats = result
+        updateWeekly()
+    }
+
+    private func updateWeekly() {
+        let cutoff = Calendar.current.date(byAdding: .day, value: -7, to: Date()) ?? Date()
+        weeklyKm = sessions.filter { $0.startDate > cutoff }
+            .reduce(0.0) { $0 + $1.totalDistanceM } / 1000
+        weeklyTrend = sessions
+            .filter { $0.driveMode == .normal && $0.startDate >= cutoff }
+            .sorted { $0.startDate < $1.startDate }
     }
 
     private func formatTotalDrivingTime(_ seconds: Double) -> String {
