@@ -115,8 +115,8 @@ final class StatsCache {
     private init() {}
 
     private let fileURL: URL? = {
-        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
-        return caches.appendingPathComponent("aggregateStats.json")
+        guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
+        return support.appendingPathComponent("aggregateStats.json")
     }()
 
     private var memKey = ""

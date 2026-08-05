@@ -20,8 +20,8 @@ final class RouteSnapshotCache {
     private let memory = NSCache<NSString, UIImage>()
 
     private let diskDir: URL? = {
-        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
-        let dir = caches.appendingPathComponent("routeThumbs", isDirectory: true)
+        guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
+        let dir = support.appendingPathComponent("routeThumbs", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }()
@@ -223,12 +223,26 @@ struct RouteThumbnailView: View {
             }
             let scale = displayScale
             let scheme = colorScheme
+            let color = session.driveMode.uiColor
+            let sz = size
             let built = await makeRouteThumbnail(
-                polylines: [(coords, session.driveMode.uiColor)],
-                size: size, scale: scale, colorScheme: scheme)
+                polylines: [(coords, color)],
+                size: sz, scale: scale, colorScheme: scheme)
             if let built {
                 RouteSnapshotCache.shared.store(built, for: cacheKey)
                 image = built
+                // Render the alternate color scheme in the background so it's
+                // ready on next launch regardless of which mode the user is in.
+                let altScheme: ColorScheme = scheme == .dark ? .light : .dark
+                let altKey = RouteSnapshotCache.key(for: session, size: sz, colorScheme: altScheme)
+                if RouteSnapshotCache.shared.diskImage(for: altKey) == nil {
+                    Task(priority: .background) {
+                        if let alt = await makeRouteThumbnail(
+                            polylines: [(coords, color)], size: sz, scale: scale, colorScheme: altScheme) {
+                            RouteSnapshotCache.shared.store(alt, for: altKey)
+                        }
+                    }
+                }
             }
         }
     }
@@ -288,10 +302,26 @@ struct TripThumbnailView: View {
             guard !polylines.isEmpty else { return }
             let scale = displayScale
             let scheme = colorScheme
-            let built = await makeRouteThumbnail(polylines: polylines, size: size, scale: scale, colorScheme: scheme)
+            let sz = size
+            // Capture the alt key before any await so we don't touch SwiftData models later.
+            let altScheme: ColorScheme = scheme == .dark ? .light : .dark
+            let altCs = altScheme == .dark ? "dk" : "lt"
+            let sig = trip.sessions
+                .map { "\(Int($0.startDate.timeIntervalSinceReferenceDate))" }
+                .sorted().joined(separator: ",")
+            let altKey = "trip-[\(sig)]-\(Int(sz.width))x\(Int(sz.height))-\(altCs)"
+            let built = await makeRouteThumbnail(polylines: polylines, size: sz, scale: scale, colorScheme: scheme)
             if let built {
                 RouteSnapshotCache.shared.store(built, for: cacheKey)
                 image = built
+                if RouteSnapshotCache.shared.diskImage(for: altKey) == nil {
+                    Task(priority: .background) {
+                        if let alt = await makeRouteThumbnail(
+                            polylines: polylines, size: sz, scale: scale, colorScheme: altScheme) {
+                            RouteSnapshotCache.shared.store(alt, for: altKey)
+                        }
+                    }
+                }
             }
         }
     }
