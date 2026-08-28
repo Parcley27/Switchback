@@ -37,19 +37,7 @@ struct ContentView: View {
 
             Tab("History", systemImage: "clock.arrow.circlepath") {
                 NavigationStack {
-                    // HistoryView must not appear until migration is done: its @Query
-                    // would load every session's arrays (inline SQLite BLOBs) at once,
-                    // causing an OOM crash. Once migration is complete, all arrays are in
-                    // external files and @Query only loads small row metadata.
-                    if migration.isComplete {
-                        HistoryView()
-                    } else {
-                        ContentUnavailableView {
-                            Label("Preparing History", systemImage: "clock.arrow.circlepath")
-                        } description: {
-                            Text("Updating drive data for the first time…")
-                        }
-                    }
+                    HistoryView()
                 }
             }
 

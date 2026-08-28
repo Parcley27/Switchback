@@ -46,6 +46,7 @@ struct HistoryView: View {
         _sessions = Query(descriptor)
     }
     @Environment(\.modelContext) private var modelContext
+    @Environment(MigrationState.self) private var migration
     @State private var showingMapsView = false
     @State private var editMode: EditMode = .inactive
     @State private var selection: Set<PersistentIdentifier> = []
@@ -87,6 +88,15 @@ struct HistoryView: View {
             }
         )
         .background(Color(.systemGroupedBackground).ignoresSafeArea())
+        .overlay {
+            if !migration.isComplete {
+                Color(.systemGroupedBackground)
+                    .ignoresSafeArea()
+                    .overlay { ProgressView() }
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.3), value: migration.isComplete)
         .navigationTitle("History")
         .searchable(text: $searchText, prompt: "Search drives…")
         .toolbar {

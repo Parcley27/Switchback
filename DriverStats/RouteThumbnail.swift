@@ -151,15 +151,23 @@ func makeRouteThumbnail(
 // History tab's RouteThumbnailView gets instant hits instead of building on first scroll.
 func precacheThumbnails(for session: DriveSession, scale: CGFloat) async {
     guard session.totalDistanceM > 0 else { return }
-    let lats = session.routeLatitudes
-    let lons  = session.routeLongitudes
-    guard lats.count >= 2, lats.count == lons.count else { return }
+
+    // Prefer the compact inline polyline to avoid loading large external route arrays.
+    let coords: [CLLocationCoordinate2D]
+    let decoded = session.decodedThumbnailCoordinates()
+    if decoded.count >= 2 {
+        coords = decoded
+    } else {
+        let lats = session.routeLatitudes
+        let lons = session.routeLongitudes
+        guard lats.count >= 2, lats.count == lons.count else { return }
+        let step = max(1, lats.count / 150)
+        coords = stride(from: 0, to: lats.count, by: step).map {
+            CLLocationCoordinate2D(latitude: lats[$0], longitude: lons[$0])
+        }
+    }
 
     let size  = CGSize(width: 76, height: 70)
-    let step  = max(1, lats.count / 150)
-    let coords = stride(from: 0, to: lats.count, by: step).map {
-        CLLocationCoordinate2D(latitude: lats[$0], longitude: lons[$0])
-    }
     let color = session.driveMode.uiColor
 
     for scheme in [ColorScheme.light, ColorScheme.dark] {
@@ -182,6 +190,7 @@ struct RouteThumbnailView: View {
 
     @Environment(\.displayScale) private var displayScale
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.modelContext) private var modelContext
     @State private var image: UIImage? = nil
 
     private var cacheKey: String {
@@ -214,13 +223,23 @@ struct RouteThumbnailView: View {
             if let cached = RouteSnapshotCache.shared.image(for: cacheKey) {
                 image = cached; return
             }
-            // Generate a new snapshot.
-            let lats  = session.routeLatitudes
-            let lons  = session.routeLongitudes
-            guard lats.count >= 2, lats.count == lons.count else { return }
-            let step  = max(1, lats.count / 150)
-            let coords = stride(from: 0, to: lats.count, by: step).map {
-                CLLocationCoordinate2D(latitude: lats[$0], longitude: lons[$0])
+            // Prefer the compact inline polyline — avoids loading large external route arrays.
+            // For sessions recorded before this field existed, fall back to the full arrays
+            // and persist the compact polyline so future renders don't need to repeat this.
+            let coords: [CLLocationCoordinate2D]
+            let decoded = session.decodedThumbnailCoordinates()
+            if decoded.count >= 2 {
+                coords = decoded
+            } else {
+                let lats = session.routeLatitudes
+                let lons = session.routeLongitudes
+                guard lats.count >= 2, lats.count == lons.count else { return }
+                let step = max(1, lats.count / 150)
+                coords = stride(from: 0, to: lats.count, by: step).map {
+                    CLLocationCoordinate2D(latitude: lats[$0], longitude: lons[$0])
+                }
+                session.thumbnailPolyline = DriveSession.encodePolyline(lats: lats, lons: lons)
+                try? modelContext.save()
             }
             let scale = displayScale
             let scheme = colorScheme

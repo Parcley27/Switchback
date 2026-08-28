@@ -147,6 +147,10 @@ actor BlobMigrationActor {
         n.peakEventLons          = s.peakEventLons
         n.peakEventFormatted     = s.peakEventFormatted
 
+        // Populate compact thumbnail polyline while arrays are already in memory
+        n.thumbnailPolyline = s.thumbnailPolyline
+            ?? DriveSession.encodePolyline(lats: n.routeLatitudes, lons: n.routeLongitudes)
+
         // Preserve trip membership
         n.trip = s.trip
 
