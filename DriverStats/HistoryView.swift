@@ -33,8 +33,18 @@ private enum DurationFilter: String, CaseIterable, Hashable {
 // MARK: - History List (outer shell — owns @Query, applies .searchable)
 
 struct HistoryView: View {
-    @Query(sort: \DriveSession.startDate, order: .reverse) private var sessions: [DriveSession]
+    // Capped at 50 most-recent sessions to prevent OOM. Loading all sessions with
+    // external-storage arrays causes a 2-3 GB spike that crashes on older devices.
+    @Query private var sessions: [DriveSession]
     @Query(sort: \Trip.createdDate, order: .reverse) private var trips: [Trip]
+
+    init() {
+        var descriptor = FetchDescriptor<DriveSession>(
+            sortBy: [SortDescriptor(\DriveSession.startDate, order: .reverse)]
+        )
+        descriptor.fetchLimit = 25
+        _sessions = Query(descriptor)
+    }
     @Environment(\.modelContext) private var modelContext
     @State private var showingMapsView = false
     @State private var editMode: EditMode = .inactive
@@ -155,16 +165,17 @@ struct HistoryView: View {
             guard !surfaceEventsMigrated else { return }
             let threshold = (UserDefaults.standard.object(forKey: "ds.surfaceThreshold") as? Double) ?? 0.4
             let container = modelContext.container
-            // Run on a background ModelContext so the main thread stays free
-            await Task.detached(priority: .background) {
-                let ctx = ModelContext(container)
-                let descriptor = FetchDescriptor<DriveSession>()
-                guard let all = try? ctx.fetch(descriptor) else { return }
-                for session in all where !session.rawVert.isEmpty {
-                    session.recomputeSurfaceEvents(threshold: threshold)
+            // Process one session at a time so only one session's rawVert array is in
+            // memory at a time; loading all sessions at once caused OOM with many drives.
+            do {
+                let total = try await SurfaceEventsMigrationActor(modelContainer: container).sessionCount()
+                for offset in 0..<total {
+                    _ = try await SurfaceEventsMigrationActor(modelContainer: container)
+                        .migrateOne(at: offset, threshold: threshold)
                 }
-                try? ctx.save()
-            }.value
+            } catch {
+                print("[SurfaceMigration] error: \(error)")
+            }
             surfaceEventsMigrated = true
         }
     }
@@ -520,6 +531,7 @@ private struct HistoryStatsHeader: View, Equatable {
     @State private var weeklyTrend: [DriveSession] = []
 
     static func == (lhs: HistoryStatsHeader, rhs: HistoryStatsHeader) -> Bool {
+        print("[Diag][Equatable] called — lhs=\(lhs.sessions.count) rhs=\(rhs.sessions.count)")
         guard lhs.sessions.count == rhs.sessions.count else { return false }
         return zip(lhs.sessions, rhs.sessions).allSatisfy { $0 === $1 }
     }
@@ -612,21 +624,31 @@ private struct HistoryStatsHeader: View, Equatable {
 
     private func loadStatsAsync() async {
         let key = statsKey
-        // Memory-only check: zero I/O, renders instantly for warm cache
+        let t0 = CFAbsoluteTimeGetCurrent()
+        // Memory hit — instant, no I/O
         if let fast = StatsCache.shared.memoryLoad(key: key) {
+            print("[Diag][Stats] memory-hit key=\(key) (\(String(format: "%.1f", (CFAbsoluteTimeGetCurrent()-t0)*1000)) ms)")
             loadedStats = fast
             updateWeekly()
             return
         }
-        // Memory miss: yield once so the skeleton frame renders before disk/compute work
-        await Task.yield()
-        let result: CachedStats
+        // Disk hit — small JSON file, fast read on main thread
         if let onDisk = StatsCache.shared.load(key: key) {
-            result = onDisk
-        } else {
-            result = CachedStats.build(from: sessions)
-            StatsCache.shared.save(result, key: key)
+            print("[Diag][Stats] disk-hit key=\(key) (\(String(format: "%.1f", (CFAbsoluteTimeGetCurrent()-t0)*1000)) ms)")
+            loadedStats = onDisk
+            updateWeekly()
+            return
         }
+        // Full miss — snapshot sessions on main actor (scalar reads only), build off main thread
+        print("[Diag][Stats] MISS key=\(key) sessions=\(sessions.count) — snapshotting...")
+        let t1 = CFAbsoluteTimeGetCurrent()
+        let snapshots = sessions.map { $0.statsSnapshot }
+        print("[Diag][Stats] snapshot done in \(String(format: "%.1f", (CFAbsoluteTimeGetCurrent()-t1)*1000)) ms — building...")
+        let result = await Task.detached(priority: .userInitiated) {
+            CachedStats.build(from: snapshots)
+        }.value
+        print("[Diag][Stats] build done, total=\(String(format: "%.1f", (CFAbsoluteTimeGetCurrent()-t0)*1000)) ms")
+        StatsCache.shared.save(result, key: key)
         loadedStats = result
         updateWeekly()
     }

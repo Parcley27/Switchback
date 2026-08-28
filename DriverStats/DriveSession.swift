@@ -77,30 +77,30 @@ final class DriveSession {
     // MARK: Smoothness score (0–100)
     var smoothnessScore: Double = 0
 
-    // MARK: Route (parallel arrays)
-    var routeLatitudes: [Double] = []
-    var routeLongitudes: [Double] = []
-    var routeSpeeds: [Double] = []
-    var routeAltitudes: [Double] = []
+    // MARK: Route (parallel arrays — external so @Query doesn't load them into memory eagerly)
+    @Attribute(.externalStorage) var routeLatitudes: [Double] = []
+    @Attribute(.externalStorage) var routeLongitudes: [Double] = []
+    @Attribute(.externalStorage) var routeSpeeds: [Double] = []
+    @Attribute(.externalStorage) var routeAltitudes: [Double] = []
 
     // MARK: Place names (reverse-geocoded after save)
     var startPlaceName: String?
     var endPlaceName: String?
 
-    // MARK: g-g scatter (parallel arrays — lateral, forward in g)
-    var ggScatterLat: [Double] = []
-    var ggScatterFwd: [Double] = []
+    // MARK: g-g scatter (parallel arrays — external storage)
+    @Attribute(.externalStorage) var ggScatterLat: [Double] = []
+    @Attribute(.externalStorage) var ggScatterFwd: [Double] = []
 
     // MARK: Raw pre-smoothing 10 Hz samples (Float for compactness — used for recomputation)
-    var rawFwd: [Float] = []
-    var rawLat: [Float] = []
-    var rawVert: [Float] = []
+    @Attribute(.externalStorage) var rawFwd: [Float] = []
+    @Attribute(.externalStorage) var rawLat: [Float] = []
+    @Attribute(.externalStorage) var rawVert: [Float] = []
 
     // MARK: Peak event annotations (parallel arrays — type raw value, lat, lon, formatted string)
-    var peakEventTypes: [Int] = []
-    var peakEventLats: [Double] = []
-    var peakEventLons: [Double] = []
-    var peakEventFormatted: [String] = []
+    @Attribute(.externalStorage) var peakEventTypes: [Int] = []
+    @Attribute(.externalStorage) var peakEventLats: [Double] = []
+    @Attribute(.externalStorage) var peakEventLons: [Double] = []
+    @Attribute(.externalStorage) var peakEventFormatted: [String] = []
 
     // MARK: Lap splits (seconds per lap, empty when no circuit was detected)
     var lapSplitSeconds: [Double] = []
@@ -113,6 +113,15 @@ final class DriveSession {
 
     // MARK: Draft flag — true while a recording is in progress; cleared on finalize/recovery
     var isDraft: Bool = false
+
+    // MARK: Migration flags
+    // arraysMigrated: V2 migration marker (no longer relied upon — re-assigning in place
+    //   doesn't force CoreData to externalize data; kept so existing records aren't broken).
+    var arraysMigrated: Bool = false
+    // arraysExternalized: V3 migration marker. false = arrays still in inline SQLite BLOBs
+    //   and must be rebuilt via BlobMigration before @Query can safely load this session.
+    //   Set true only when a session is written fresh (new insert) with external storage.
+    var arraysExternalized: Bool = false
 
     // Empty init used by SessionRecorder to create a placeholder draft at recording start.
     // All stored properties initialize to their declared defaults.
@@ -185,6 +194,8 @@ final class DriveSession {
         peakEventLons = result.peakEvents.map { $0.coordinate.longitude }
         peakEventFormatted = result.peakEvents.map { $0.formatted }
         lapSplitSeconds = result.lapSplits
+        arraysMigrated = true
+        arraysExternalized = true
     }
 
     // MARK: - Merge initializer
@@ -282,6 +293,8 @@ final class DriveSession {
         surfaceEventCount  = first.surfaceEventCount  + second.surfaceEventCount
 
         smoothnessScore    = 0  // replaced by recompute()
+        arraysMigrated     = true
+        arraysExternalized = true
     }
 
     // MARK: - Split initializer
@@ -406,6 +419,8 @@ final class DriveSession {
         peakNetAccel = 0; avgNetAccel = 0; rmsNet = 0; peakNetJerk = 0; avgNetJerk = 0
         surfaceEventCount = 0; smoothnessScore = 0
         lapSplitSeconds = []
+        arraysMigrated = true
+        arraysExternalized = true
     }
 
     private static func nearestRouteIdx(lat: Double, lon: Double,
@@ -457,11 +472,42 @@ final class DriveSession {
         peakNetAccel = 0; avgNetAccel = 0; rmsNet = 0; peakNetJerk = 0; avgNetJerk = 0
         surfaceEventCount = 0
         lapSplitSeconds = []
+        arraysMigrated = true
+        arraysExternalized = true
     }
 
     // MARK: Computed helpers
 
     var movingTimeSeconds: Double { max(0, durationSeconds - stoppingTimeSeconds) }
+
+    var statsSnapshot: SessionSnapshot {
+        SessionSnapshot(
+            totalDistanceM: totalDistanceM,
+            durationSeconds: durationSeconds,
+            movingTimeSeconds: movingTimeSeconds,
+            stoppingTimeSeconds: stoppingTimeSeconds,
+            stopCount: stopCount,
+            smoothnessScore: smoothnessScore,
+            startDate: startDate,
+            avgSpeedMps: avgSpeedMps,
+            avgMovingSpeedMps: avgMovingSpeedMps,
+            maxSpeedMps: maxSpeedMps,
+            hardAccelCount: hardAccelCount,
+            hardBrakingCount: hardBrakingCount,
+            hardCorneringCount: hardCorneringCount,
+            surfaceEventCount: surfaceEventCount,
+            peakNetAccel: peakNetAccel,
+            peakForward: peakForward,
+            peakBraking: peakBraking,
+            peakRight: peakRight,
+            peakLeft: peakLeft,
+            rmsNet: rmsNet,
+            estimatedSizeBytes: estimatedSizeBytes,
+            driveModeRaw: driveModeRaw,
+            peakNetJerk: peakNetJerk,
+            lapSplitCount: lapSplitSeconds.count
+        )
+    }
 
     var driveMode: DriveMode {
         get { DriveMode(rawValue: driveModeRaw) ?? .normal }
@@ -482,12 +528,12 @@ final class DriveSession {
         return start
     }
 
-    /// Approximate in-database size
+    /// Approximate storage size, derived from drive duration so it never touches the
+    /// external-storage arrays (loading those for every session caused OOM in History).
+    /// Route ~1 Hz × 4 arrays × 8 B; raw/gg ~10 Hz × 5 arrays × avg 6 B.
     var estimatedSizeBytes: Int {
-        let routeBytes = (routeLatitudes.count * 4 + peakEventTypes.count * 4) * 8
-        let ggBytes = (ggScatterLat.count + ggScatterFwd.count) * 8
-        let rawBytes = (rawFwd.count + rawLat.count + rawVert.count) * 4
-        return routeBytes + ggBytes + rawBytes + 380
+        let dur = Int(max(0, durationSeconds))
+        return dur * 312 + 380   // 312 B/s ≈ route(32) + gg(160) + raw(120)
     }
 
     func recompute(hardThreshold: Double, surfaceThreshold: Double,

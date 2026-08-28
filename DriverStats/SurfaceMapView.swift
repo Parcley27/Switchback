@@ -35,6 +35,7 @@ struct SurfaceMapView: View {
     let sessions: [DriveSession]
 
     @State private var surfaceData: [SessionSurfaceData] = []
+    @State private var isLoading = false
 
     private var sessionsSignature: Int {
         sessions.reduce(0) { acc, s in acc &+ s.surfaceEventCount &+ Int(s.totalDistanceM) }
@@ -45,12 +46,20 @@ struct SurfaceMapView: View {
             SurfaceMapRepresentable(surfaceData: surfaceData)
             legendPanel
         }
+        .overlay {
+            if isLoading && !sessions.isEmpty {
+                ProgressView()
+                    .padding(16)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+        }
         .task(id: sessionsSignature) {
             let sig = sessionsSignature
             if let cached = SurfaceDataCache.shared.get(for: sig) {
                 surfaceData = cached
                 return
             }
+            isLoading = true
 
             // Extract SwiftData objects on the main actor into plain Sendable values
             let sources: [(lats: [Double], lons: [Double],
@@ -87,6 +96,7 @@ struct SurfaceMapView: View {
 
             SurfaceDataCache.shared.set(built, for: sig)
             surfaceData = built
+            isLoading = false
         }
     }
 

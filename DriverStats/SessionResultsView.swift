@@ -35,6 +35,7 @@ struct SessionResultsView: View {
     let result: SessionResult
 
     @State private var didSave = false
+    @State private var isSaving = false
 
     var body: some View {
         NavigationStack {
@@ -50,6 +51,14 @@ struct SessionResultsView: View {
             .navigationTitle("Drive Summary")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    if isSaving {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text("Saving…").font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Done") { dismiss() }
                 }
@@ -63,10 +72,28 @@ struct SessionResultsView: View {
                 let startCoord = first.coordinate
                 let endCoord = last.coordinate
                 let scale = displayScale
+                isSaving = true
                 Task {
                     await geocodePlaceNames(session: session, start: startCoord, end: endCoord)
                     await fillRouteGaps(session: session, context: modelContext)
                     await precacheThumbnails(for: session, scale: scale)
+                    // Precompute aggregate stats so the History tab loads instantly
+                    let allSessions = (try? modelContext.fetch(
+                        FetchDescriptor<DriveSession>(sortBy: [SortDescriptor(\.startDate, order: .reverse)])
+                    )) ?? []
+                    let statsKey = StatsCache.key(for: allSessions)
+                    if StatsCache.shared.memoryLoad(key: statsKey) == nil {
+                        let t0 = CFAbsoluteTimeGetCurrent()
+                        print("[Diag][SessionResults] precomputing stats for \(allSessions.count) sessions...")
+                        let snapshots = allSessions.map { $0.statsSnapshot }
+                        print("[Diag][SessionResults] snapshot done in \(String(format: "%.1f", (CFAbsoluteTimeGetCurrent()-t0)*1000)) ms")
+                        let built = await Task.detached(priority: .background) {
+                            CachedStats.build(from: snapshots)
+                        }.value
+                        print("[Diag][SessionResults] build done, total=\(String(format: "%.1f", (CFAbsoluteTimeGetCurrent()-t0)*1000)) ms")
+                        StatsCache.shared.save(built, key: statsKey)
+                    }
+                    isSaving = false
                 }
             }
         }
@@ -79,15 +106,23 @@ struct SessionResultsView: View {
         let descriptor = FetchDescriptor<NamedLocation>()
         let namedLocations = (try? modelContext.fetch(descriptor)) ?? []
 
-        if let named = namedLocationName(for: start, in: namedLocations) {
-            session.startPlaceName = named
-        } else {
-            session.startPlaceName = await reverseName(coordinate: start)
-        }
-        if let named = namedLocationName(for: end, in: namedLocations) {
-            session.endPlaceName = named
-        } else {
+        let namedStart = namedLocationName(for: start, in: namedLocations)
+        let namedEnd = namedLocationName(for: end, in: namedLocations)
+
+        if namedStart != nil && namedEnd != nil {
+            session.startPlaceName = namedStart
+            session.endPlaceName = namedEnd
+        } else if let n = namedStart {
+            session.startPlaceName = n
             session.endPlaceName = await reverseName(coordinate: end)
+        } else if let n = namedEnd {
+            session.endPlaceName = n
+            session.startPlaceName = await reverseName(coordinate: start)
+        } else {
+            async let startName = reverseName(coordinate: start)
+            async let endName = reverseName(coordinate: end)
+            session.startPlaceName = await startName
+            session.endPlaceName = await endName
         }
     }
 

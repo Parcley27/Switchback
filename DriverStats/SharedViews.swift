@@ -28,7 +28,7 @@ struct SpeedChart: View {
     private var decimated: [(index: Int, speed: Double)] {
         guard !speedsKph.isEmpty else { return [] }
         let step = max(1, speedsKph.count / 500)
-        return speedsKph.indices.filter { $0 % step == 0 }.map { (index: $0, speed: speedsKph[$0]) }
+        return stride(from: 0, to: speedsKph.count, by: step).map { (index: $0, speed: speedsKph[$0]) }
     }
     private var yMax: Double { max(speedsKph.max() ?? 10, 10) * 1.15 }
     var body: some View {
@@ -45,7 +45,7 @@ struct ElevationChart: View {
     private var decimated: [(index: Int, alt: Double)] {
         guard !altitudesM.isEmpty else { return [] }
         let step = max(1, altitudesM.count / 500)
-        return altitudesM.indices.filter { $0 % step == 0 }.map { (index: $0, alt: altitudesM[$0]) }
+        return stride(from: 0, to: altitudesM.count, by: step).map { (index: $0, alt: altitudesM[$0]) }
     }
     private var yRange: ClosedRange<Double> {
         let mn = altitudesM.min() ?? 0; let mx = altitudesM.max() ?? 10

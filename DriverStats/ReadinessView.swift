@@ -27,7 +27,7 @@ struct ReadinessView: View {
     var body: some View {
         List {
 
-            Section("Signal Acquisition") {
+            Section {
                 HStack(spacing: 20) {
                     VStack(spacing: 6) {
                         HStack(alignment: .bottom, spacing: 5) {
@@ -64,6 +64,13 @@ struct ReadinessView: View {
                              : "—")
                             .font(.system(.headline, design: .monospaced))
                             .monospacedDigit()
+                    }
+                }
+            } header: {
+                HStack(spacing: 6) {
+                    Text("Signal Acquisition")
+                    if !location.hasValidFix {
+                        ProgressView().controlSize(.mini).padding(.leading, 2)
                     }
                 }
             }

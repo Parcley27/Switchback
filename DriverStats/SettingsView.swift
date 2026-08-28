@@ -23,6 +23,7 @@ struct SettingsView: View {
     @Environment(\.openURL) var openURL
 
     @State private var needsRecompute = false
+    @State private var isRecomputing = false
     @State private var showEraseConfirmation = false
     @State private var showClearThumbnailConfirmation = false
     @State private var showClearStatsConfirmation = false
@@ -150,8 +151,18 @@ struct SettingsView: View {
             } header: {
                 Text("Detection Thresholds")
             } footer: {
-                if needsRecompute {
-                    Label("Recomputing session history…", systemImage: "arrow.triangle.2.circlepath")
+                if needsRecompute || isRecomputing {
+                    HStack(spacing: 6) {
+                        if isRecomputing {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.footnote)
+                        }
+                        Text(isRecomputing ? "Recomputing session history…" : "Changes apply in a moment…")
+                    }
+                    .foregroundStyle(.secondary)
+                    .font(.footnote)
                 }
             }
 
@@ -353,8 +364,10 @@ struct SettingsView: View {
             guard needsRecompute else { return }
             try? await Task.sleep(for: .seconds(1.5))
             guard !Task.isCancelled else { return }
-            recomputeAllSessions()
             needsRecompute = false
+            isRecomputing = true
+            await recomputeAllSessions()
+            isRecomputing = false
         }
         .alert("Erase All Drives?", isPresented: $showEraseConfirmation) {
             Button("Erase All", role: .destructive, action: eraseAllDrives)
@@ -382,7 +395,7 @@ struct SettingsView: View {
         }
     }
 
-    private func recomputeAllSessions() {
+    private func recomputeAllSessions() async {
         let descriptor = FetchDescriptor<DriveSession>()
         guard let sessions = try? modelContext.fetch(descriptor) else { return }
         for session in sessions {
@@ -394,6 +407,7 @@ struct SettingsView: View {
                 suppressVertical: motion.suppressVerticalEvents
             )
             session.recomputeSurfaceEvents(threshold: motion.surfaceThresholdG)
+            await Task.yield()
         }
         StatsCache.shared.clear()
         try? modelContext.save()

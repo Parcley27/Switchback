@@ -5,6 +5,35 @@
 
 import Foundation
 
+// Lightweight Sendable snapshot of per-session data needed for aggregate stats.
+// Captured on the main actor then passed to a detached task for off-thread computation.
+struct SessionSnapshot: Sendable {
+    let totalDistanceM: Double
+    let durationSeconds: Double
+    let movingTimeSeconds: Double
+    let stoppingTimeSeconds: Double
+    let stopCount: Int
+    let smoothnessScore: Double
+    let startDate: Date
+    let avgSpeedMps: Double
+    let avgMovingSpeedMps: Double
+    let maxSpeedMps: Double
+    let hardAccelCount: Int
+    let hardBrakingCount: Int
+    let hardCorneringCount: Int
+    let surfaceEventCount: Int
+    let peakNetAccel: Double
+    let peakForward: Double
+    let peakBraking: Double
+    let peakRight: Double
+    let peakLeft: Double
+    let rmsNet: Double
+    let estimatedSizeBytes: Int
+    let driveModeRaw: Int
+    let peakNetJerk: Double
+    let lapSplitCount: Int
+}
+
 // All aggregate statistics across every drive session, Codable for JSON disk persistence.
 struct CachedStats: Codable {
     let totalDurationSeconds: Double
@@ -45,7 +74,8 @@ struct CachedStats: Codable {
     let avgPeakJerk: Double
     let totalLapSplits: Int
 
-    static func build(from sessions: [DriveSession]) -> CachedStats {
+    // Accepts Sendable snapshots so this function can be called from a detached task.
+    static func build(from sessions: [SessionSnapshot]) -> CachedStats {
         let n = sessions.count
         let totalDist = sessions.reduce(0.0) { $0 + $1.totalDistanceM }
         let totalDur = sessions.reduce(0.0) { $0 + $1.durationSeconds }
@@ -105,7 +135,7 @@ struct CachedStats: Codable {
             racingSessionCount: sessions.filter { $0.driveModeRaw == 2 }.count,
             bestPeakJerk: sessions.map { $0.peakNetJerk }.max() ?? 0,
             avgPeakJerk: n == 0 ? 0 : sessions.reduce(0.0) { $0 + $1.peakNetJerk } / Double(n),
-            totalLapSplits: sessions.reduce(0) { $0 + $1.lapSplitSeconds.count }
+            totalLapSplits: sessions.reduce(0) { $0 + $1.lapSplitCount }
         )
     }
 }
@@ -133,15 +163,22 @@ final class StatsCache {
         return memStats
     }
 
-    func load(key: String) -> CachedStats? {
-        if memKey == key, let s = memStats { return s }
+    // Disk-only read with no side effects on the memory cache — safe to call from a
+    // background thread. Returns nil on any miss (wrong key, missing file, decode error).
+    func diskLoad(key: String) -> CachedStats? {
         guard let url = fileURL,
               let data = try? Data(contentsOf: url),
               let envelope = try? JSONDecoder().decode(Envelope.self, from: data),
               envelope.key == key else { return nil }
-        memKey = key
-        memStats = envelope.stats
         return envelope.stats
+    }
+
+    func load(key: String) -> CachedStats? {
+        if memKey == key, let s = memStats { return s }
+        guard let stats = diskLoad(key: key) else { return nil }
+        memKey = key
+        memStats = stats
+        return stats
     }
 
     func save(_ stats: CachedStats, key: String) {

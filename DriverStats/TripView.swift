@@ -24,9 +24,7 @@ struct TripView: View {
     private let gapThresholdMeters: Double = 500
 
     private var ordered: [DriveSession] { trip.orderedSessions }
-    private var gaps: [(first: DriveSession, second: DriveSession, gapSeconds: Double, gapMeters: Double)] {
-        trip.sessionGaps()
-    }
+    @State private var gaps: [(first: DriveSession, second: DriveSession, gapSeconds: Double, gapMeters: Double)] = []
 
     var body: some View {
         List {
@@ -140,6 +138,9 @@ struct TripView: View {
             Button("OK", role: .cancel) { gapFillError = nil }
         } message: {
             if let err = gapFillError { Text(err) }
+        }
+        .task(id: trip.sessions.count) {
+            gaps = trip.sessionGaps()
         }
     }
 

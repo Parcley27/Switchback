@@ -6,6 +6,7 @@
 import CoreLocation
 import CryptoKit
 import MapKit
+import SwiftData
 import SwiftUI
 
 // MARK: - Snapshot cache (memory + disk)
@@ -260,11 +261,10 @@ struct TripThumbnailView: View {
     @State private var image: UIImage? = nil
 
     private var cacheKey: String {
-        let sig = trip.sessions
-            .map { "\(Int($0.startDate.timeIntervalSinceReferenceDate))" }
-            .sorted().joined(separator: ",")
+        let maxTs = trip.sessions.map { Int($0.startDate.timeIntervalSinceReferenceDate) }.max() ?? 0
+        let sig = "\(trip.sessions.count):\(maxTs)"
         let cs = colorScheme == .dark ? "dk" : "lt"
-        return "trip-[\(sig)]-\(Int(size.width))x\(Int(size.height))-\(cs)"
+        return "trip-\(trip.persistentModelID.hashValue)-[\(sig)]-\(Int(size.width))x\(Int(size.height))-\(cs)"
     }
 
     var body: some View {
@@ -285,7 +285,8 @@ struct TripThumbnailView: View {
         }
         .task(id: cacheKey) {
             guard !trip.sessions.isEmpty else { return }
-            if let cached = RouteSnapshotCache.shared.image(for: cacheKey) {
+            let key = cacheKey  // capture once before any await
+            if let cached = RouteSnapshotCache.shared.image(for: key) {
                 image = cached; return
             }
             var polylines: [(coords: [CLLocationCoordinate2D], color: UIColor)] = []
@@ -303,16 +304,13 @@ struct TripThumbnailView: View {
             let scale = displayScale
             let scheme = colorScheme
             let sz = size
-            // Capture the alt key before any await so we don't touch SwiftData models later.
             let altScheme: ColorScheme = scheme == .dark ? .light : .dark
-            let altCs = altScheme == .dark ? "dk" : "lt"
-            let sig = trip.sessions
-                .map { "\(Int($0.startDate.timeIntervalSinceReferenceDate))" }
-                .sorted().joined(separator: ",")
-            let altKey = "trip-[\(sig)]-\(Int(sz.width))x\(Int(sz.height))-\(altCs)"
+            let currentSuffix = scheme == .dark ? "-dk" : "-lt"
+            let altSuffix = altScheme == .dark ? "-dk" : "-lt"
+            let altKey = key.hasSuffix(currentSuffix) ? String(key.dropLast(currentSuffix.count)) + altSuffix : key
             let built = await makeRouteThumbnail(polylines: polylines, size: sz, scale: scale, colorScheme: scheme)
             if let built {
-                RouteSnapshotCache.shared.store(built, for: cacheKey)
+                RouteSnapshotCache.shared.store(built, for: key)
                 image = built
                 if RouteSnapshotCache.shared.diskImage(for: altKey) == nil {
                     Task(priority: .background) {

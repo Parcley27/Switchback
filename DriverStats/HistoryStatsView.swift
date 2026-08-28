@@ -101,14 +101,17 @@ struct HistoryStatsView: View {
                 cachedStats = fast
                 return
             }
-            await Task.yield()
             if let onDisk = StatsCache.shared.load(key: key) {
                 cachedStats = onDisk
-            } else {
-                let built = CachedStats.build(from: sessions)
-                StatsCache.shared.save(built, key: key)
-                cachedStats = built
+                return
             }
+            // Full miss — snapshot on main actor, build off main thread
+            let snapshots = sessions.map { $0.statsSnapshot }
+            let built = await Task.detached(priority: .userInitiated) {
+                CachedStats.build(from: snapshots)
+            }.value
+            StatsCache.shared.save(built, key: key)
+            cachedStats = built
         }
     }
 
