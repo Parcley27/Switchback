@@ -14,6 +14,7 @@ import SwiftUI
 
 struct NamedLocationsView: View {
     @Environment(\.modelContext) private var modelContext
+    @Environment(DriveLibrary.self) private var library
     @Query(sort: \NamedLocation.name) private var locations: [NamedLocation]
     @State private var showingAdd = false
     @State private var editingLocation: NamedLocation?
@@ -127,17 +128,8 @@ struct NamedLocationsView: View {
     // MARK: - Bulk geocode
 
     private func startGeocode(forceAll: Bool) {
-        let descriptor = FetchDescriptor<DriveSession>()
-        guard let all = try? modelContext.fetch(descriptor) else { return }
-
-        let targets: [DriveSession]
-        if forceAll {
-            targets = all.filter { $0.routeLatitudes.count >= 2 }
-        } else {
-            targets = all.filter {
-                $0.routeLatitudes.count >= 2
-                && ($0.startPlaceName == nil || $0.endPlaceName == nil)
-            }
+        let targets = library.drives.filter {
+            ($0.routePointCount >= 2 || $0.needsUpgrade) && (forceAll || $0.startPlaceName == nil || $0.endPlaceName == nil)
         }
 
         guard !targets.isEmpty else { return }
@@ -145,18 +137,18 @@ struct NamedLocationsView: View {
         geocodeProgress = (done: 0, total: targets.count)
 
         geocodeTask = Task {
-            for (i, session) in targets.enumerated() {
+            for (i, drive) in targets.enumerated() {
                 guard !Task.isCancelled else { break }
+                guard let session = library.session(drive.id, in: modelContext),
+                      let ends = library.endpoints(of: drive, in: modelContext) else { continue }
 
-                let lats = session.routeLatitudes
-                let lons = session.routeLongitudes
-                let startCoord = CLLocationCoordinate2D(latitude: lats[0], longitude: lons[0])
-                let endCoord   = CLLocationCoordinate2D(latitude: lats[lats.count - 1], longitude: lons[lons.count - 1])
+                let startCoord = ends.start
+                let endCoord   = ends.end
                 let currentLocations = locations  // capture current named locations
 
                 // Named location takes priority over geocoding
                 if forceAll || session.startPlaceName == nil {
-                    if let named = namedLocationName(for: startCoord, in: currentLocations) {
+                    if let named = currentLocations.name(for: startCoord) {
                         session.startPlaceName = named
                     } else {
                         session.startPlaceName = await reverseGeocode(startCoord)
@@ -168,7 +160,7 @@ struct NamedLocationsView: View {
                 guard !Task.isCancelled else { break }
 
                 if forceAll || session.endPlaceName == nil {
-                    if let named = namedLocationName(for: endCoord, in: currentLocations) {
+                    if let named = currentLocations.name(for: endCoord) {
                         session.endPlaceName = named
                     } else {
                         session.endPlaceName = await reverseGeocode(endCoord)
@@ -183,11 +175,6 @@ struct NamedLocationsView: View {
             geocodeTask = nil
             geocodeProgress = nil
         }
-    }
-
-    private func namedLocationName(for coordinate: CLLocationCoordinate2D,
-                                   in locs: [NamedLocation]) -> String? {
-        locs.filter { $0.contains(coordinate) }.min(by: { $0.radius < $1.radius })?.name
     }
 
     private func reverseGeocode(_ coordinate: CLLocationCoordinate2D) async -> String? {
@@ -207,48 +194,26 @@ struct NamedLocationsView: View {
     /// - Clears a name that came from a location that has since been deleted or moved away,
     ///   letting the history card fall back to the date label.
     private func propagateToAllSessions() {
-        let descriptor = FetchDescriptor<DriveSession>()
-        guard let sessions = try? modelContext.fetch(descriptor) else { return }
-
-        let currentNames = Set(locations.map(\.name))
         // Names that existed before but are now gone (deleted or renamed).
-        let removedNames = knownNamesOnAppear.subtracting(currentNames)
+        let removedNames = knownNamesOnAppear.subtracting(locations.map(\.name))
 
-        var changed = false
-        for session in sessions {
-            guard session.routeLatitudes.count >= 2,
-                  session.routeLongitudes.count == session.routeLatitudes.count else { continue }
-
-            let startCoord = CLLocationCoordinate2D(
-                latitude: session.routeLatitudes[0],
-                longitude: session.routeLongitudes[0]
-            )
-            let endCoord = CLLocationCoordinate2D(
-                latitude: session.routeLatitudes[session.routeLatitudes.count - 1],
-                longitude: session.routeLongitudes[session.routeLongitudes.count - 1]
-            )
-
-            // Apply the most-specific (smallest-radius) matching named location.
-            let bestStart = locations.filter { $0.contains(startCoord) }.min(by: { $0.radius < $1.radius })
-            if let name = bestStart?.name, session.startPlaceName != name {
-                session.startPlaceName = name
-                changed = true
-            } else if bestStart == nil, let current = session.startPlaceName, removedNames.contains(current) {
-                // The name came from a location that no longer exists — clear it.
-                session.startPlaceName = nil
-                changed = true
-            }
-
-            let bestEnd = locations.filter { $0.contains(endCoord) }.min(by: { $0.radius < $1.radius })
-            if let name = bestEnd?.name, session.endPlaceName != name {
-                session.endPlaceName = name
-                changed = true
-            } else if bestEnd == nil, let current = session.endPlaceName, removedNames.contains(current) {
-                session.endPlaceName = nil
-                changed = true
-            }
+        func updated(_ current: String?, at coordinate: CLLocationCoordinate2D) -> String? {
+            if let name = locations.name(for: coordinate) { return name }
+            return current.flatMap { removedNames.contains($0) ? nil : $0 }
         }
 
+        // Matching only needs the light endpoint columns; only drives whose name changes are opened.
+        var changed = false
+        for drive in library.drives {
+            guard let ends = library.endpoints(of: drive, in: modelContext) else { continue }
+            let start = updated(drive.startPlaceName, at: ends.start)
+            let end = updated(drive.endPlaceName, at: ends.end)
+            guard start != drive.startPlaceName || end != drive.endPlaceName,
+                  let session = library.session(drive.id, in: modelContext) else { continue }
+            session.startPlaceName = start
+            session.endPlaceName = end
+            changed = true
+        }
         if changed { try? modelContext.save() }
     }
 }
@@ -258,6 +223,7 @@ struct NamedLocationsView: View {
 struct NamedLocationFormView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
+    @Environment(DriveLibrary.self) private var library
 
     let existing: NamedLocation?
     var initialCoordinate: CLLocationCoordinate2D? = nil
@@ -402,19 +368,7 @@ struct NamedLocationFormView: View {
     }
 
     private func loadAllRoutes() {
-        let descriptor = FetchDescriptor<DriveSession>(
-            sortBy: [SortDescriptor(\DriveSession.startDate, order: .reverse)]
-        )
-        let sessions = (try? modelContext.fetch(descriptor)) ?? []
-        allRoutes = sessions.prefix(100).compactMap { session in
-            let lats = session.routeLatitudes
-            let lons = session.routeLongitudes
-            guard lats.count == lons.count, lats.count >= 2 else { return nil }
-            let step = max(1, lats.count / 50)
-            return stride(from: 0, to: lats.count, by: step).map {
-                CLLocationCoordinate2D(latitude: lats[$0], longitude: lons[$0])
-            }
-        }
+        allRoutes = library.drives.prefix(100).map(\.thumbnailCoordinates).filter { $0.count >= 2 }
     }
 
     private func save() {

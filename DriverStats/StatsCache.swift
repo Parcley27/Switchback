@@ -4,39 +4,10 @@
 //
 
 import Foundation
-import SwiftData
-
-// Lightweight Sendable snapshot of per-session data needed for aggregate stats.
-// Captured on the main actor then passed to a detached task for off-thread computation.
-struct SessionSnapshot: Sendable {
-    let totalDistanceM: Double
-    let durationSeconds: Double
-    let movingTimeSeconds: Double
-    let stoppingTimeSeconds: Double
-    let stopCount: Int
-    let smoothnessScore: Double
-    let startDate: Date
-    let avgSpeedMps: Double
-    let avgMovingSpeedMps: Double
-    let maxSpeedMps: Double
-    let hardAccelCount: Int
-    let hardBrakingCount: Int
-    let hardCorneringCount: Int
-    let surfaceEventCount: Int
-    let peakNetAccel: Double
-    let peakForward: Double
-    let peakBraking: Double
-    let peakRight: Double
-    let peakLeft: Double
-    let rmsNet: Double
-    let estimatedSizeBytes: Int
-    let driveModeRaw: Int
-    let peakNetJerk: Double
-    let lapSplitCount: Int
-}
 
 // All aggregate statistics across every drive session, Codable for JSON disk persistence.
-struct CachedStats: Codable {
+nonisolated struct CachedStats: Codable, Equatable, Sendable {
+    var driveCount = 0
     let totalDurationSeconds: Double
     let totalMovingTimeSeconds: Double
     let totalStoppingTimeSeconds: Double
@@ -75,153 +46,88 @@ struct CachedStats: Codable {
     let avgPeakJerk: Double
     let totalLapSplits: Int
 
-    // Accepts Sendable snapshots so this function can be called from a detached task.
-    static func build(from sessions: [SessionSnapshot]) -> CachedStats {
-        let n = sessions.count
-        let totalDist = sessions.reduce(0.0) { $0 + $1.totalDistanceM }
-        let totalDur = sessions.reduce(0.0) { $0 + $1.durationSeconds }
-        let totalMoving = sessions.reduce(0.0) { $0 + $1.movingTimeSeconds }
-        let totalStopping = sessions.reduce(0.0) { $0 + $1.stoppingTimeSeconds }
-        let totalStops = sessions.reduce(0) { $0 + $1.stopCount }
-        let scores: [Double] = sessions.map { $0.smoothnessScore }
+    /// Folds every drive into the totals in one pass. `drives` must be newest first, without drafts.
+    static func build(from drives: [DriveSummary]) -> CachedStats {
+        let n = drives.count
+        var dur = 0.0, moving = 0.0, stopping = 0.0, dist = 0.0, speed = 0.0, movingSpeed = 0.0
+        var score = 0.0, net = 0.0, rms = 0.0, jerk = 0.0
+        var stops = 0, accel = 0, brake = 0, corner = 0, surface = 0, bytes = 0, laps = 0
+        var modes = [0, 0, 0]
+        var longest = -Double.infinity, shortest = Double.infinity, top = -Double.infinity
+        var bestScore = -Double.infinity, worstScore = Double.infinity
+        var bestNet = -Double.infinity, bestFwd = -Double.infinity, bestBrake = -Double.infinity
+        var bestCorner = -Double.infinity, bestJerk = -Double.infinity
 
-        // Calendar days
+        // Drives are sorted, so each calendar day is one contiguous run and needs one lookup.
         let calendar = Calendar.current
-        let uniqueDays = Set(sessions.map { calendar.startOfDay(for: $0.startDate) })
+        var days = 0
+        var day: DateInterval? = nil
 
-        // Avg drives/week: span from earliest to latest date, minimum 1 week
-        let firstDate = sessions.map { $0.startDate }.min()
-        let lastDate = sessions.map { $0.startDate }.max()
-        let spanWeeks: Double
-        if let first = firstDate, let last = lastDate {
-            let spanSeconds = last.timeIntervalSince(first)
-            spanWeeks = max(1.0, spanSeconds / (7 * 24 * 3600))
-        } else {
-            spanWeeks = 1.0
+        for d in drives {
+            dur += d.durationSeconds; moving += d.movingTimeSeconds; stopping += d.stoppingTimeSeconds
+            dist += d.totalDistanceM; speed += d.avgSpeedMps; movingSpeed += d.avgMovingSpeedMps
+            score += d.smoothnessScore; net += d.peakNetAccel; rms += d.rmsNet; jerk += d.peakNetJerk
+            stops += d.stopCount; accel += d.hardAccelCount; brake += d.hardBrakingCount
+            corner += d.hardCorneringCount; surface += d.surfaceEventCount
+            bytes += d.estimatedSizeBytes; laps += d.lapSplitCount
+            if modes.indices.contains(d.driveModeRaw) { modes[d.driveModeRaw] += 1 }
+
+            let km = d.totalDistanceM / 1000
+            longest = max(longest, km); if km > 0 { shortest = min(shortest, km) }
+            top = max(top, d.maxSpeedMps)
+            bestScore = max(bestScore, d.smoothnessScore); worstScore = min(worstScore, d.smoothnessScore)
+            bestNet = max(bestNet, d.peakNetAccel); bestFwd = max(bestFwd, d.peakForward)
+            bestBrake = max(bestBrake, abs(d.peakBraking))
+            bestCorner = max(bestCorner, max(d.peakRight, abs(d.peakLeft)))
+            bestJerk = max(bestJerk, d.peakNetJerk)
+
+            if let day, day.start <= d.startDate, d.startDate < day.end { continue }
+            days += 1
+            day = calendar.dateInterval(of: .day, for: d.startDate)
         }
 
+        let count = Double(max(n, 1))
+        func orZero(_ x: Double) -> Double { x.isFinite ? x : 0 }
+        // Span from earliest to latest drive, minimum one week
+        let span = n == 0 ? 0 : drives[0].startDate.timeIntervalSince(drives[n - 1].startDate)
         return CachedStats(
-            totalDurationSeconds: totalDur,
-            totalMovingTimeSeconds: totalMoving,
-            totalStoppingTimeSeconds: totalStopping,
-            avgDurationSeconds: n == 0 ? 0 : totalDur / Double(n),
-            avgMovingTimeSeconds: n == 0 ? 0 : totalMoving / Double(n),
-            totalStops: totalStops,
-            totalDistanceM: totalDist,
-            longestDriveKm: sessions.map { $0.totalDistanceM / 1000 }.max() ?? 0,
-            avgDistanceKm: n == 0 ? 0 : totalDist / 1000 / Double(n),
-            avgOverallSpeedMps: n == 0 ? 0 : sessions.reduce(0.0) { $0 + $1.avgSpeedMps } / Double(n),
-            avgMovingSpeedMps: n == 0 ? 0 : sessions.reduce(0.0) { $0 + $1.avgMovingSpeedMps } / Double(n),
-            topSpeedMps: sessions.map { $0.maxSpeedMps }.max() ?? 0,
-            avgScore: scores.isEmpty ? 0 : scores.reduce(0, +) / Double(scores.count),
-            bestScore: scores.max() ?? 0,
-            worstScore: scores.min() ?? 0,
-            totalHardAccel: sessions.reduce(0) { $0 + $1.hardAccelCount },
-            totalHardBraking: sessions.reduce(0) { $0 + $1.hardBrakingCount },
-            totalHardCornering: sessions.reduce(0) { $0 + $1.hardCorneringCount },
-            totalSurfaceEvents: sessions.reduce(0) { $0 + $1.surfaceEventCount },
-            bestPeakNet: sessions.map { $0.peakNetAccel }.max() ?? 0,
-            avgPeakNet: n == 0 ? 0 : sessions.reduce(0.0) { $0 + $1.peakNetAccel } / Double(n),
-            bestPeakForward: sessions.map { $0.peakForward }.max() ?? 0,
-            bestPeakBraking: sessions.map { abs($0.peakBraking) }.max() ?? 0,
-            bestPeakCornering: sessions.map { max($0.peakRight, abs($0.peakLeft)) }.max() ?? 0,
-            avgRmsNet: n == 0 ? 0 : sessions.reduce(0.0) { $0 + $1.rmsNet } / Double(n),
-            trendScores: Array(sessions.prefix(12).reversed().map { Int($0.smoothnessScore) }),
-            shortestDriveKm: sessions.map { $0.totalDistanceM / 1000 }.filter { $0 > 0 }.min() ?? 0,
-            totalDaysWithDrives: uniqueDays.count,
-            avgDrivesPerWeek: n == 0 ? 0 : Double(n) / spanWeeks,
-            totalRawBytes: sessions.reduce(0) { $0 + $1.estimatedSizeBytes },
-            normalSessionCount: sessions.filter { $0.driveModeRaw == 0 }.count,
-            offroadSessionCount: sessions.filter { $0.driveModeRaw == 1 }.count,
-            racingSessionCount: sessions.filter { $0.driveModeRaw == 2 }.count,
-            bestPeakJerk: sessions.map { $0.peakNetJerk }.max() ?? 0,
-            avgPeakJerk: n == 0 ? 0 : sessions.reduce(0.0) { $0 + $1.peakNetJerk } / Double(n),
-            totalLapSplits: sessions.reduce(0) { $0 + $1.lapSplitCount }
-        )
+            driveCount: n,
+            totalDurationSeconds: dur, totalMovingTimeSeconds: moving, totalStoppingTimeSeconds: stopping,
+            avgDurationSeconds: dur / count, avgMovingTimeSeconds: moving / count,
+            totalStops: stops, totalDistanceM: dist,
+            longestDriveKm: orZero(longest), avgDistanceKm: dist / 1000 / count,
+            avgOverallSpeedMps: speed / count, avgMovingSpeedMps: movingSpeed / count, topSpeedMps: orZero(top),
+            avgScore: score / count, bestScore: orZero(bestScore), worstScore: orZero(worstScore),
+            totalHardAccel: accel, totalHardBraking: brake, totalHardCornering: corner, totalSurfaceEvents: surface,
+            bestPeakNet: orZero(bestNet), avgPeakNet: net / count,
+            bestPeakForward: orZero(bestFwd), bestPeakBraking: orZero(bestBrake), bestPeakCornering: orZero(bestCorner),
+            avgRmsNet: rms / count,
+            trendScores: drives.prefix(12).reversed().map { Int($0.smoothnessScore) },
+            shortestDriveKm: orZero(shortest), totalDaysWithDrives: days,
+            avgDrivesPerWeek: n == 0 ? 0 : Double(n) / max(1.0, span / (7 * 24 * 3600)),
+            totalRawBytes: bytes,
+            normalSessionCount: modes[0], offroadSessionCount: modes[1], racingSessionCount: modes[2],
+            bestPeakJerk: orZero(bestJerk), avgPeakJerk: jerk / count, totalLapSplits: laps)
     }
 }
 
-// Fetches all non-draft sessions in a background context and extracts scalar-only
-// SessionSnapshot values. Never touches any @Attribute(.externalStorage) array, so
-// loading all sessions is safe regardless of session count.
-@ModelActor
-actor AllSessionsStatsActor {
-    func buildSnapshots() throws -> (snapshots: [SessionSnapshot], key: String) {
-        let desc = FetchDescriptor<DriveSession>(
-            predicate: #Predicate { !$0.isDraft },
-            sortBy: [SortDescriptor(\DriveSession.startDate, order: .reverse)]
-        )
-        let sessions = try modelContext.fetch(desc)
-        let latest = sessions.first?.startDate.timeIntervalSinceReferenceDate ?? 0
-        let key = "v2:\(sessions.count):\(Int(latest))"
-        return (sessions.map { $0.statsSnapshot }, key)
+/// The last computed stats, on disk, so totals can be shown before the store has been read on a
+/// cold launch. DriveLibrary recomputes them from the drives on every load, so this can never be
+/// more than a moment out of date and needs no invalidation key.
+nonisolated enum StatsCache {
+    private static let fileURL = URL.applicationSupportDirectory.appending(path: "aggregateStats.json")
+
+    static func load() -> CachedStats? {
+        guard let data = try? Data(contentsOf: fileURL) else { return nil }
+        return try? JSONDecoder().decode(CachedStats.self, from: data)
     }
-}
-
-final class StatsCache {
-    static let shared = StatsCache()
-    private init() {}
-
-    private let fileURL: URL? = {
-        guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
-        return support.appendingPathComponent("aggregateStats.json")
-    }()
-
-    private var memKey = ""
-    private var memStats: CachedStats? = nil
-
-    static func key(for sessions: [DriveSession]) -> String {
-        let latest = sessions.first?.startDate.timeIntervalSinceReferenceDate ?? 0
-        return "v1:\(sessions.count):\(Int(latest))"
+    static func save(_ stats: CachedStats) {
+        try? JSONEncoder().encode(stats).write(to: fileURL, options: .atomic)
     }
-
-    // Instant memory-only check — no disk I/O, safe to call from SwiftUI body.
-    func memoryLoad(key: String) -> CachedStats? {
-        guard memKey == key else { return nil }
-        return memStats
+    static func clear() {
+        try? FileManager.default.removeItem(at: fileURL)
     }
-
-    // Disk-only read with no side effects on the memory cache — safe to call from a
-    // background thread. Returns nil on any miss (wrong key, missing file, decode error).
-    func diskLoad(key: String) -> CachedStats? {
-        guard let url = fileURL,
-              let data = try? Data(contentsOf: url),
-              let envelope = try? JSONDecoder().decode(Envelope.self, from: data),
-              envelope.key == key else { return nil }
-        return envelope.stats
-    }
-
-    func load(key: String) -> CachedStats? {
-        if memKey == key, let s = memStats { return s }
-        guard let stats = diskLoad(key: key) else { return nil }
-        memKey = key
-        memStats = stats
-        return stats
-    }
-
-    func save(_ stats: CachedStats, key: String) {
-        memKey = key
-        memStats = stats
-        guard let url = fileURL,
-              let data = try? JSONEncoder().encode(Envelope(key: key, stats: stats)) else { return }
-        try? data.write(to: url, options: .atomic)
-    }
-
-    func clear() {
-        memKey = ""
-        memStats = nil
-        guard let url = fileURL else { return }
-        try? FileManager.default.removeItem(at: url)
-    }
-
-    var diskSizeBytes: Int {
-        guard let url = fileURL,
-              let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize else { return 0 }
-        return size
-    }
-
-    private struct Envelope: Codable {
-        let key: String
-        let stats: CachedStats
+    static var diskSizeBytes: Int {
+        (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
     }
 }

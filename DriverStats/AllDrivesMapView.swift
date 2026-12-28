@@ -7,125 +7,7 @@
 
 import CoreLocation
 import MapKit
-import SwiftData
 import SwiftUI
-
-// MARK: - Lightweight snapshot for the all-drives overview map
-
-// Sendable — carries only the compact thumbnail polyline (≤50 pts, stored inline in
-// SQLite) rather than the full @Attribute(.externalStorage) route arrays. This lets the
-// overview map render every drive ever recorded without touching external storage for
-// each session, which is what caused the multi-GB OOM spike this cap was added to avoid.
-struct DriveMapSnapshot: Sendable, Identifiable {
-    let id: PersistentIdentifier
-    let driveModeRaw: Int
-    let smoothnessScore: Double
-    let coordinates: [CLLocationCoordinate2D]
-
-    var driveMode: DriveMode { DriveMode(rawValue: driveModeRaw) ?? .normal }
-
-    // thumbnailPolyline isn't external storage, so this is a cheap read regardless of which
-    // actor calls it — small lists synchronously on the main actor (e.g. a single trip's
-    // sessions), or paged inside AllDrivesMapDataActor. Marked nonisolated because this target
-    // defaults unannotated types to @MainActor (SWIFT_DEFAULT_ACTOR_ISOLATION), which would
-    // otherwise make this init unusable from a background actor for no real reason — it
-    // touches no main-actor-only state.
-    nonisolated init?(session: DriveSession) {
-        let coords = session.decodedThumbnailCoordinates()
-        guard coords.count >= 2 else { return nil }
-        id = session.persistentModelID
-        driveModeRaw = session.driveModeRaw
-        smoothnessScore = session.smoothnessScore
-        coordinates = coords
-    }
-
-    nonisolated init(id: PersistentIdentifier, driveModeRaw: Int, smoothnessScore: Double, coordinates: [CLLocationCoordinate2D]) {
-        self.id = id
-        self.driveModeRaw = driveModeRaw
-        self.smoothnessScore = smoothnessScore
-        self.coordinates = coordinates
-    }
-}
-
-@ModelActor
-actor AllDrivesMapDataActor {
-    // Fetches in small pages rather than one FetchDescriptor for the whole table. Every other
-    // migration actor in this codebase (BlobMigrationActor, SurfaceEventsMigrationActor) already
-    // avoids materializing more than a handful of DriveSession objects at once — this was the
-    // one place still asking SwiftData for all ~278 full model objects (each with a dozen
-    // @Attribute(.externalStorage) properties) in a single call, which reliably never returned.
-    func fetchSnapshots() throws -> [DriveMapSnapshot] {
-        var result: [DriveMapSnapshot] = []
-        let pageSize = 40
-        var offset = 0
-        while true {
-            var desc = FetchDescriptor<DriveSession>(
-                predicate: #Predicate { !$0.isDraft },
-                sortBy: [SortDescriptor(\DriveSession.startDate, order: .reverse)]
-            )
-            desc.fetchLimit = pageSize
-            desc.fetchOffset = offset
-            let page = try modelContext.fetch(desc)
-            if page.isEmpty { break }
-            result.append(contentsOf: page.compactMap { DriveMapSnapshot(session: $0) })
-            if page.count < pageSize { break }
-            offset += pageSize
-        }
-        return result
-    }
-}
-
-// MARK: - Per-drive route detail
-
-/// Fetches one session's route decimated to `maxPoints`, by its persistent identifier. Touches
-/// that single session's @Attribute(.externalStorage) route arrays — bounded to whichever few
-/// drives are actually visible on screen when the user zooms in, never the whole library at once.
-@ModelActor
-actor DriveRouteDetailActor {
-    func fetchRoute(id: PersistentIdentifier, maxPoints: Int) -> [CLLocationCoordinate2D]? {
-        guard let session = modelContext.model(for: id) as? DriveSession else { return nil }
-        let lats = session.routeLatitudes
-        let lons = session.routeLongitudes
-        guard lats.count >= 2, lats.count == lons.count else { return nil }
-        let step = max(1, lats.count / maxPoints)
-        return stride(from: 0, to: lats.count, by: step).map {
-            CLLocationCoordinate2D(latitude: lats[$0], longitude: lons[$0])
-        }
-    }
-}
-
-// MARK: - Thumbnail backfill
-
-/// Populates `thumbnailPolyline` for sessions that predate the field, one at a time (mirrors
-/// BlobMigrationActor/SurfaceEventsMigrationActor). History's own list only ever shows the 25
-/// most-recent sessions, and a thumbnail is otherwise only computed lazily when a row scrolls
-/// into view there — so most of the library can go without one indefinitely. The all-drives map
-/// needs every session's thumbnail up front, so this runs to completion (with progress reported
-/// to the caller) the first time the Map tab appears, instead of trickling in over many launches.
-@ModelActor
-actor ThumbnailBackfillActor {
-    func pendingCount() throws -> Int {
-        try modelContext.fetchCount(
-            FetchDescriptor<DriveSession>(
-                predicate: #Predicate { $0.thumbnailPolyline == nil && !$0.isDraft }
-            )
-        )
-    }
-
-    /// Backfills one pending session. Returns false when none remain.
-    func backfillOne() throws -> Bool {
-        var desc = FetchDescriptor<DriveSession>(
-            predicate: #Predicate { $0.thumbnailPolyline == nil && !$0.isDraft }
-        )
-        desc.fetchLimit = 1
-        guard let session = try modelContext.fetch(desc).first else { return false }
-        session.thumbnailPolyline = DriveSession.encodePolyline(
-            lats: session.routeLatitudes, lons: session.routeLongitudes
-        )
-        try modelContext.save()
-        return true
-    }
-}
 
 // MARK: - Indeterminate loading bar
 
@@ -160,63 +42,21 @@ private struct IndeterminateLoadingBar: View {
     }
 }
 
-// MARK: - Map tab (backfill progress + all-drives overview)
+// MARK: - Map tab
 
 struct AllDrivesMapTabView: View {
-    private enum Phase {
-        case checking
-        case backfilling(done: Int, total: Int)
-        case ready([DriveMapSnapshot])
-    }
-
-    @State private var phase: Phase = .checking
-    @Environment(\.modelContext) private var modelContext
+    @Environment(DriveLibrary.self) private var library
 
     var body: some View {
         Group {
-            switch phase {
-            case .checking:
+            if library.isLoaded {
+                AllDrivesMapView(drives: library.drives.filter { !$0.isDraft })
+            } else {
                 IndeterminateLoadingBar()
                     .frame(maxWidth: 240)
-            case .backfilling(let done, let total):
-                VStack(spacing: 12) {
-                    ProgressView(value: Double(done), total: Double(max(total, 1)))
-                        .frame(maxWidth: 240)
-                    Text("Preparing \(total) drives…")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-            case .ready(let snapshots):
-                AllDrivesMapView(snapshots: snapshots)
             }
         }
         .toolbarVisibility(.hidden, for: .navigationBar)
-        .task { await loadIfNeeded() }
-    }
-
-    // Only ever fires once per app session — Phase starts at .checking and the TabView keeps
-    // this view alive across tab switches, so subsequent visits just show the already-loaded
-    // map. On the very first visit (or the first one after new drives were recorded), any
-    // sessions missing a thumbnailPolyline are backfilled one at a time — same safe pattern as
-    // BlobMigrationActor/SurfaceEventsMigrationActor — with progress reported back for the bar.
-    private func loadIfNeeded() async {
-        guard case .checking = phase else { return }
-        let container = modelContext.container
-        do {
-            let pendingThumbs = try await ThumbnailBackfillActor(modelContainer: container).pendingCount()
-            if pendingThumbs > 0 {
-                phase = .backfilling(done: 0, total: pendingThumbs)
-                var done = 0
-                while try await ThumbnailBackfillActor(modelContainer: container).backfillOne() {
-                    done += 1
-                    phase = .backfilling(done: done, total: pendingThumbs)
-                }
-            }
-            let snapshots = try await AllDrivesMapDataActor(modelContainer: container).fetchSnapshots()
-            phase = .ready(snapshots)
-        } catch {
-            phase = .ready([])
-        }
     }
 }
 
@@ -257,19 +97,19 @@ enum MapDisplayStyle: String, CaseIterable, Identifiable {
 // MARK: - All-drives map with legend
 
 struct AllDrivesMapView: View {
-    let snapshots: [DriveMapSnapshot]
-    @Environment(\.modelContext) private var modelContext
+    let drives: [DriveSummary]
+    @Environment(DriveLibrary.self) private var library
     @State private var mapStyle: MapDisplayStyle = .standard
 
     // Unique drive modes present in the session list (excluding normal — shown via score)
     private var presentModes: [DriveMode] {
-        let modes = Set(snapshots.map(\.driveMode)).subtracting([.normal])
+        let modes = Set(drives.map(\.driveMode)).subtracting([.normal])
         return DriveMode.allCases.filter { modes.contains($0) }
     }
 
     var body: some View {
         ZStack(alignment: .top) {
-            AllDrivesMapRepresentable(snapshots: snapshots, container: modelContext.container, mapStyle: mapStyle)
+            AllDrivesMapRepresentable(drives: drives, library: library, mapStyle: mapStyle)
                 .ignoresSafeArea()
 
             // Legend + map-style switcher, pinned to the top and respecting the safe area (the
@@ -334,8 +174,8 @@ struct AllDrivesMapView: View {
 // MARK: - Underlying UIViewRepresentable
 
 private struct AllDrivesMapRepresentable: UIViewRepresentable {
-    let snapshots: [DriveMapSnapshot]
-    let container: ModelContainer
+    let drives: [DriveSummary]
+    let library: DriveLibrary
     let mapStyle: MapDisplayStyle
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -348,7 +188,7 @@ private struct AllDrivesMapRepresentable: UIViewRepresentable {
     }
 
     func updateUIView(_ map: MKMapView, context: Context) {
-        context.coordinator.update(map: map, snapshots: snapshots, container: container)
+        context.coordinator.update(map: map, drives: drives, library: library)
         context.coordinator.updateMapStyle(map: map, style: mapStyle)
     }
 
@@ -377,45 +217,58 @@ private struct AllDrivesMapRepresentable: UIViewRepresentable {
             map.preferredConfiguration = style.configuration
         }
 
-        private var snapshotIDs: Set<PersistentIdentifier> = []
-        private var snapshotsByID: [PersistentIdentifier: DriveMapSnapshot] = [:]
-        // polyline object ID → snapshot (fast renderer lookup)
-        private var snapshotForPolyline: [ObjectIdentifier: DriveMapSnapshot] = [:]
-        // drive ID → its current on-map overlay, at whatever tier it's currently rendered at
-        private var polylineForSnapshotID: [PersistentIdentifier: MKPolyline] = [:]
-        // drive ID → index into detailTiers already applied (-1 = still the original thumbnail)
-        private var tierForID: [PersistentIdentifier: Int] = [:]
-        private var loadingIDs: Set<PersistentIdentifier> = []
-        private var container: ModelContainer?
+        /// What a drive looks like on the map. A drive is redrawn only when this changes.
+        private struct Look: Equatable {
+            let line: Data
+            let mode: Int
+            let score: Double
+        }
+        private struct Entry {
+            var look: Look
+            var polyline: MKPolyline
+            var rect: MKMapRect
+            /// Index into detailTiers already applied (-1 = still the thumbnail).
+            var tier = -1
+        }
 
-        func update(map: MKMapView, snapshots: [DriveMapSnapshot], container: ModelContainer) {
-            self.container = container
-            let newIDs = Set(snapshots.map(\.id))
-            guard newIDs != snapshotIDs else { return }
+        private var entries: [RowID: Entry] = [:]
+        private var ids: Set<RowID> = []
+        private var colors: [ObjectIdentifier: UIColor] = [:]
+        private var hasFramed = false
+        private weak var library: DriveLibrary?
+        private var detailTask: Task<Void, Never>?
 
-            snapshotIDs = newIDs
-            snapshotsByID = Dictionary(uniqueKeysWithValues: snapshots.map { ($0.id, $0) })
-            tierForID.removeAll()
-            loadingIDs.removeAll()
-
-            map.removeOverlays(map.overlays)
-            snapshotForPolyline.removeAll()
-            polylineForSnapshotID.removeAll()
-
-            var unionRect = MKMapRect.null
-            var overlays: [MKPolyline] = []
-            for snapshot in snapshots {
-                let polyline = MKPolyline(coordinates: snapshot.coordinates, count: snapshot.coordinates.count)
-                snapshotForPolyline[ObjectIdentifier(polyline)] = snapshot
-                polylineForSnapshotID[snapshot.id] = polyline
-                overlays.append(polyline)
-                unionRect = unionRect.union(polyline.boundingMapRect)
+        /// Adds, removes and redraws only the drives that changed since the last call.
+        func update(map: MKMapView, drives: [DriveSummary], library: DriveLibrary) {
+            self.library = library
+            var removed: [MKOverlay] = [], added: [MKPolyline] = []
+            var seen = Set<RowID>(minimumCapacity: drives.count)
+            for drive in drives {
+                guard let line = drive.thumbnailPolyline, line.count >= 16 else { continue }
+                seen.insert(drive.id)
+                let look = Look(line: line, mode: drive.driveModeRaw, score: drive.smoothnessScore)
+                if let old = entries[drive.id] {
+                    if old.look == look { continue }
+                    removed.append(old.polyline); colors[ObjectIdentifier(old.polyline)] = nil
+                }
+                let coords = drive.thumbnailCoordinates
+                let polyline = MKPolyline(coordinates: coords, count: coords.count)
+                colors[ObjectIdentifier(polyline)] = Self.color(for: drive)
+                entries[drive.id] = Entry(look: look, polyline: polyline, rect: polyline.boundingMapRect)
+                added.append(polyline)
             }
-            map.addOverlays(overlays, level: .aboveRoads)
+            for id in ids.subtracting(seen) {
+                guard let old = entries.removeValue(forKey: id) else { continue }
+                removed.append(old.polyline); colors[ObjectIdentifier(old.polyline)] = nil
+            }
+            ids = seen
+            if !removed.isEmpty { map.removeOverlays(removed) }
+            if !added.isEmpty { map.addOverlays(added, level: .aboveRoads) }
 
-            guard !unionRect.isNull else { return }
+            guard !hasFramed, !entries.isEmpty else { return }
+            hasFramed = true
             map.setVisibleMapRect(
-                unionRect,
+                entries.values.reduce(MKMapRect.null) { $0.union($1.rect) },
                 edgePadding: UIEdgeInsets(top: 40, left: 20, bottom: 40, right: 20),
                 animated: false
             )
@@ -425,47 +278,39 @@ private struct AllDrivesMapRepresentable: UIViewRepresentable {
             upgradeVisibleDrivesIfNeeded(map: mapView)
         }
 
-        // Steps a visible drive up through detailTiers as you zoom in — never skips back down,
-        // never touches drives off screen. Each step re-fetches that one drive's own route at a
-        // higher point count; it's never blended with any other drive's points.
+        // Steps visible drives up through detailTiers as you zoom in — never back down, never drives
+        // off screen. Routes are read in small batches by one task; moving the map cancels what is
+        // left, so only drives still on screen are ever loaded.
         private func upgradeVisibleDrivesIfNeeded(map: MKMapView) {
-            guard let container else { return }
             let span = map.region.span
             let maxSpan = max(span.latitudeDelta, span.longitudeDelta)
-
-            // Highest tier whose threshold we've zoomed past (-1 if none yet).
-            var targetTier = -1
-            for (index, tier) in detailTiers.enumerated() where maxSpan < tier.spanThreshold {
-                targetTier = index
-            }
-            guard targetTier >= 0 else { return }
-
-            let visibleRect = map.visibleMapRect
-            for (id, polyline) in polylineForSnapshotID {
-                let currentTier = tierForID[id] ?? -1
-                guard currentTier < targetTier, !loadingIDs.contains(id) else { continue }
-                guard visibleRect.intersects(polyline.boundingMapRect) else { continue }
-                loadingIDs.insert(id)
-                let maxPoints = detailTiers[targetTier].maxPoints
-                Task { [weak self, weak map] in
-                    let coords = await DriveRouteDetailActor(modelContainer: container)
-                        .fetchRoute(id: id, maxPoints: maxPoints)
-                    await MainActor.run {
-                        guard let self, let map else { return }
-                        self.loadingIDs.remove(id)
-                        guard let coords, coords.count >= 2,
-                              let snapshot = self.snapshotsByID[id],
-                              let oldPolyline = self.polylineForSnapshotID[id] else { return }
-                        let newPolyline = MKPolyline(coordinates: coords, count: coords.count)
-                        self.snapshotForPolyline.removeValue(forKey: ObjectIdentifier(oldPolyline))
-                        self.snapshotForPolyline[ObjectIdentifier(newPolyline)] = snapshot
-                        self.polylineForSnapshotID[id] = newPolyline
-                        self.tierForID[id] = targetTier
-                        map.removeOverlay(oldPolyline)
-                        map.addOverlay(newPolyline, level: .aboveRoads)
-                    }
+            guard let target = detailTiers.lastIndex(where: { maxSpan < $0.spanThreshold }), let library else { return }
+            let visible = map.visibleMapRect
+            let wanted = entries.filter { $0.value.tier < target && visible.intersects($0.value.rect) }.map(\.key)
+            detailTask?.cancel()
+            guard !wanted.isEmpty else { return }
+            detailTask = Task { [weak self, weak map] in
+                for from in stride(from: 0, to: wanted.count, by: 24) {
+                    let batch = Array(wanted[from..<min(from + 24, wanted.count)])
+                    let routes = await library.routes(batch, maxPoints: self?.detailTiers[target].maxPoints ?? 0)
+                    guard !Task.isCancelled, let self, let map else { return }
+                    self.apply(routes, tier: target, on: map)
                 }
             }
+        }
+
+        private func apply(_ routes: [RowID: [CLLocationCoordinate2D]], tier: Int, on map: MKMapView) {
+            var removed: [MKOverlay] = [], added: [MKPolyline] = []
+            for (id, coords) in routes {
+                guard var entry = entries[id], entry.tier < tier, coords.count >= 2 else { continue }
+                let polyline = MKPolyline(coordinates: coords, count: coords.count)
+                colors[ObjectIdentifier(polyline)] = colors.removeValue(forKey: ObjectIdentifier(entry.polyline))
+                removed.append(entry.polyline); added.append(polyline)
+                entry.polyline = polyline; entry.rect = polyline.boundingMapRect; entry.tier = tier
+                entries[id] = entry
+            }
+            map.removeOverlays(removed)
+            map.addOverlays(added, level: .aboveRoads)
         }
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
@@ -473,22 +318,23 @@ private struct AllDrivesMapRepresentable: UIViewRepresentable {
                 return MKOverlayRenderer(overlay: overlay)
             }
             let renderer = MKPolylineRenderer(polyline: polyline)
-            let snapshot = snapshotForPolyline[ObjectIdentifier(polyline)]
-            if let snapshot = snapshot, snapshot.driveMode != .normal {
-                renderer.strokeColor = snapshot.driveMode.uiColor.withAlphaComponent(0.8)
-            } else {
-                renderer.strokeColor = scoreColor(snapshot?.smoothnessScore ?? 50).withAlphaComponent(0.66)
-            }
+            renderer.strokeColor = colors[ObjectIdentifier(polyline)] ?? Self.scoreColor(50).withAlphaComponent(0.66)
             renderer.lineWidth = 8
             renderer.lineCap = .round
             renderer.lineJoin = .round
             return renderer
         }
 
+        private static func color(for drive: DriveSummary) -> UIColor {
+            drive.driveMode != .normal
+                ? drive.driveMode.uiColor.withAlphaComponent(0.8)
+                : scoreColor(drive.smoothnessScore).withAlphaComponent(0.66)
+        }
+
         // MARK: Private helpers
 
         // Red → orange → yellow → green ramp mapping score 0–100
-        private func scoreColor(_ score: Double) -> UIColor {
+        private static func scoreColor(_ score: Double) -> UIColor {
             let t = CGFloat(max(0, min(1, score / 100.0)))
             let hue: CGFloat
             if t < 1/3 {

@@ -13,25 +13,25 @@ import SwiftUI
 struct TripView: View {
     @Bindable var trip: Trip
     @Environment(\.modelContext) private var modelContext
+    @Environment(DriveLibrary.self) private var library
 
     @State private var isRenamingTrip = false
     @State private var pendingName = ""
-    @State private var fillingGap: ObjectIdentifier? = nil
+    @State private var fillingGap: RowID? = nil
     @State private var gapFillError: String? = nil
 
     @AppStorage("ds.geoLabels") private var geoLabels: Bool = true
 
     private let gapThresholdMeters: Double = 500
 
-    private var ordered: [DriveSession] { trip.orderedSessions }
-    @State private var gaps: [(first: DriveSession, second: DriveSession, gapSeconds: Double, gapMeters: Double)] = []
-
     var body: some View {
+        let summary = TripSummary(library.drives(inTrip: trip))
+        let gaps = summary.gaps()
         List {
             // Map section
-            if !trip.sessionList.isEmpty {
+            if !summary.drives.isEmpty {
                 Section {
-                    AllDrivesMapView(snapshots: trip.sessionList.compactMap(DriveMapSnapshot.init(session:)))
+                    AllDrivesMapView(drives: summary.drives)
                         .frame(height: 200)
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .listRowInsets(EdgeInsets())
@@ -45,18 +45,18 @@ struct TripView: View {
                     spacing: 10
                 ) {
                     StatCell(label: "Distance",
-                             value: formatDistance(trip.totalDistanceM))
+                             value: formatDistance(summary.totalDistanceM))
                     StatCell(label: "Drives",
-                             value: "\(trip.driveCount)")
+                             value: "\(summary.drives.count)")
                     StatCell(label: "Drive Time",
-                             value: formatDuration(trip.totalDrivingSeconds))
+                             value: formatDuration(summary.totalDrivingSeconds))
                     StatCell(label: "Total Span",
-                             value: formatDuration(trip.totalSpanSeconds))
+                             value: formatDuration(summary.totalSpanSeconds))
                     StatCell(label: "Stops",
-                             value: "\(trip.totalStops)")
-                    if !trip.scoredSessions.isEmpty {
+                             value: "\(summary.totalStops)")
+                    if summary.scoredCount > 0 {
                         StatCell(label: "Avg Score",
-                                 value: String(format: "%.0f", trip.avgSmoothnessScore),
+                                 value: String(format: "%.0f", summary.avgSmoothnessScore),
                                  accent: true)
                     }
                 }
@@ -67,16 +67,16 @@ struct TripView: View {
 
             // Drives section
             Section {
-                ForEach(Array(ordered.enumerated()), id: \.element.persistentModelID) { i, session in
-                    NavigationLink(destination: DriveSessionView(session: session)) {
-                        TripSessionRow(session: session)
+                ForEach(Array(summary.drives.enumerated()), id: \.element.id) { i, drive in
+                    NavigationLink(destination: DriveDetailScreen(id: drive.id)) {
+                        TripSessionRow(session: drive)
                     }
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
                     .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
                     .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                         Button(role: .destructive) {
-                            session.trip = nil
+                            library.session(drive.id, in: modelContext)?.trip = nil
                             try? modelContext.save()
                         } label: {
                             Label("Remove", systemImage: "minus.circle")
@@ -84,12 +84,12 @@ struct TripView: View {
                     }
 
                     // Gap connector row (shown when consecutive drives are far apart)
-                    if i < gaps.count && gaps[i].gapMeters > gapThresholdMeters {
+                    if i < gaps.count && gaps[i].meters > gapThresholdMeters {
                         let gap = gaps[i]
-                        let isLoading = fillingGap == ObjectIdentifier(gap.first)
+                        let isLoading = fillingGap == gap.first.id
                         GapConnectorRow(
-                            gapSeconds: gap.gapSeconds,
-                            gapMeters: gap.gapMeters,
+                            gapSeconds: gap.seconds,
+                            gapMeters: gap.meters,
                             isLoading: isLoading
                         ) {
                             Task { await fillGap(from: gap.first, to: gap.second) }
@@ -100,7 +100,7 @@ struct TripView: View {
                     }
                 }
             } header: {
-                Text("Drives (\(trip.driveCount))")
+                Text("Drives (\(summary.drives.count))")
                     .font(.footnote).fontWeight(.medium)
                     .textCase(.uppercase)
                     .foregroundStyle(.secondary)
@@ -139,22 +139,17 @@ struct TripView: View {
         } message: {
             if let err = gapFillError { Text(err) }
         }
-        .task(id: trip.sessionList.count) {
-            gaps = trip.sessionGaps()
-        }
     }
 
     // MARK: - Gap fill
 
-    private func fillGap(from first: DriveSession, to second: DriveSession) async {
-        guard let lastLat = first.routeLatitudes.last, let lastLon = first.routeLongitudes.last,
-              let firstLat = second.routeLatitudes.first, let firstLon = second.routeLongitudes.first else { return }
+    private func fillGap(from first: DriveSummary, to second: DriveSummary) async {
+        guard first.routePointCount > 0, second.routePointCount > 0 else { return }
+        let startCoord = first.endCoordinate
+        let endCoord   = second.startCoordinate
+        let departure  = first.endDate
 
-        let startCoord = CLLocationCoordinate2D(latitude: lastLat, longitude: lastLon)
-        let endCoord   = CLLocationCoordinate2D(latitude: firstLat, longitude: firstLon)
-        let departure  = first.startDate.addingTimeInterval(first.durationSeconds)
-
-        fillingGap = ObjectIdentifier(first)
+        fillingGap = first.id
         defer { fillingGap = nil }
 
         let request = MKDirections.Request()
@@ -200,12 +195,12 @@ struct TripView: View {
                                   start: CLLocationCoordinate2D,
                                   end: CLLocationCoordinate2D) async {
         let namedLocs = (try? modelContext.fetch(FetchDescriptor<NamedLocation>())) ?? []
-        if let named = namedLocs.filter({ $0.contains(start) }).min(by: { $0.radius < $1.radius })?.name {
+        if let named = namedLocs.name(for: start) {
             session.startPlaceName = named
         } else {
             session.startPlaceName = await reverseGeocode(start)
         }
-        if let named = namedLocs.filter({ $0.contains(end) }).min(by: { $0.radius < $1.radius })?.name {
+        if let named = namedLocs.name(for: end) {
             session.endPlaceName = named
         } else {
             session.endPlaceName = await reverseGeocode(end)
@@ -226,7 +221,7 @@ struct TripView: View {
 // MARK: - Drive row inside a trip
 
 private struct TripSessionRow: View {
-    let session: DriveSession
+    let session: DriveSummary
     @AppStorage("ds.geoLabels") private var geoLabels = true
 
     private var label: String {
@@ -331,10 +326,11 @@ private struct GapConnectorRow: View {
 
 struct TripCardView: View {
     let trip: Trip
+    let summary: TripSummary
 
     private var dateRangeLabel: String? {
-        guard let start = trip.startDate else { return nil }
-        guard let end = trip.endDate,
+        guard let start = summary.startDate else { return nil }
+        guard let end = summary.endDate,
               !Calendar.current.isDate(start, inSameDayAs: end) else {
             return start.formatted(date: .abbreviated, time: .omitted)
         }
@@ -344,7 +340,7 @@ struct TripCardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top, spacing: 12) {
-                TripThumbnailView(trip: trip)
+                TripThumbnailView(trip: trip, drives: summary.drives)
                     .frame(width: 88, height: 88)
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
@@ -364,8 +360,8 @@ struct TripCardView: View {
 
                     Spacer(minLength: 8)
 
-                    if !trip.scoredSessions.isEmpty {
-                        ScoreRing(value: Int(trip.avgSmoothnessScore), size: 42)
+                    if summary.scoredCount > 0 {
+                        ScoreRing(value: Int(summary.avgSmoothnessScore), size: 42)
                     }
                 }
                 .frame(maxWidth: .infinity)
@@ -375,11 +371,11 @@ struct TripCardView: View {
                 .padding(.top, 10)
 
             HStack(spacing: 0) {
-                DriveStatPill(systemImage: "car.2", label: "\(trip.driveCount) drive\(trip.driveCount == 1 ? "" : "s")")
+                DriveStatPill(systemImage: "car.2", label: "\(summary.drives.count) drive\(summary.drives.count == 1 ? "" : "s")")
                 Spacer()
-                DriveStatPill(systemImage: "arrow.left.and.right", label: formatDistance(trip.totalDistanceM))
+                DriveStatPill(systemImage: "arrow.left.and.right", label: formatDistance(summary.totalDistanceM))
                 Spacer()
-                DriveStatPill(systemImage: "clock", label: formatDuration(trip.totalDrivingSeconds))
+                DriveStatPill(systemImage: "clock", label: formatDuration(summary.totalDrivingSeconds))
             }
             .padding(.top, 10)
         }

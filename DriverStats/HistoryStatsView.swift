@@ -5,22 +5,17 @@
 //  Created by Pierce Oxley on 7/6/26.
 //
 
-import SwiftData
 import SwiftUI
 
 struct HistoryStatsView: View {
-    @Environment(\.modelContext) private var modelContext
+    @Environment(DriveLibrary.self) private var library
 
     private let G = 9.80665
 
-    @State private var cachedStats: CachedStats? = nil
-    @State private var totalCount: Int = 0
-    @State private var currentKey: String = ""
-
     var body: some View {
-        let n = totalCount
         List {
-            if let stats = cachedStats {
+            if let stats = library.stats {
+                let n = stats.driveCount
                 let totalHardEvents = stats.totalHardAccel + stats.totalHardBraking + stats.totalHardCornering
 
                 Section("Sessions & Time") {
@@ -96,33 +91,6 @@ struct HistoryStatsView: View {
         .listStyle(.insetGrouped)
         .navigationTitle("Full Statistics")
         .navigationBarTitleDisplayMode(.inline)
-        .task {
-            await loadStats()
-        }
-    }
-
-    private func loadStats() async {
-        do {
-            let (snapshots, key) = try await AllSessionsStatsActor(
-                modelContainer: modelContext.container
-            ).buildSnapshots()
-
-            currentKey = key
-            totalCount = snapshots.count
-
-            if let cached = StatsCache.shared.load(key: key) {
-                cachedStats = cached
-                return
-            }
-
-            let built = await Task.detached(priority: .userInitiated) {
-                CachedStats.build(from: snapshots)
-            }.value
-            StatsCache.shared.save(built, key: key)
-            cachedStats = built
-        } catch {
-            print("[HistoryStats] error loading sessions: \(error)")
-        }
     }
 
     private func fmt(_ seconds: Double) -> String {

@@ -95,34 +95,22 @@ final class SessionRecorder: ObservableObject {
     // Call on app launch (when not actively recording) to finalize any drafts left over
     // from a prior crash. Reads motion settings from UserDefaults to recompute stats.
     func recoverDrafts(context: ModelContext) {
-        let ud = UserDefaults.standard
-        let hardThreshold = (ud.object(forKey: "ds.hardThreshold") as? Double) ?? 0.3
-        let surfaceThreshold = (ud.object(forKey: "ds.surfaceThreshold") as? Double) ?? 0.4
-        let autoSmooth = (ud.object(forKey: "ds.autoSmooth") as? Bool) ?? true
-        let smoothWindow = (ud.object(forKey: "ds.autoSmoothWindow") as? Double) ?? 0.5
-        let suppressVertical = (ud.object(forKey: "ds.suppressVertical") as? Bool) ?? true
-
-        // Fetch all sessions and filter in Swift to avoid SwiftData predicate issues
-        // on the isDraft column immediately after lightweight schema migration.
-        let descriptor = FetchDescriptor<DriveSession>()
-        guard let all = try? context.fetch(descriptor) else { return }
+        // Only drafts are loaded. Fetching every drive here used to pull each full recording into
+        // memory at launch, over 3 GB for a few hundred drives.
+        let descriptor = FetchDescriptor<DriveSession>(predicate: #Predicate { $0.isDraft })
+        guard let drafts = try? context.fetch(descriptor), !drafts.isEmpty else { return }
         let staleCutoff = Date().addingTimeInterval(-Self.foreignDraftStaleSeconds)
-        let orphans = all.filter { session in
-            guard session.isDraft else { return false }
+        let orphans = drafts.filter { session in
             if session.draftDeviceID == Self.deviceID { return true }
             // Another device's draft (or a legacy draft with no stamp): only recover it if
             // its recorder has stopped snapshotting, i.e. that app crashed mid-drive.
             return (session.draftUpdatedAt ?? .distantPast) < staleCutoff
         }
         guard !orphans.isEmpty else { return }
+        let settings = AnalysisSettings.stored()
         for orphan in orphans {
-            orphan.recompute(
-                hardThreshold: hardThreshold,
-                surfaceThreshold: surfaceThreshold,
-                autoSmooth: autoSmooth,
-                smoothWindowSeconds: smoothWindow,
-                suppressVertical: suppressVertical
-            )
+            orphan.recompute(settings)
+            orphan.refreshThumbnail()
             orphan.isDraft = false
         }
         try? context.save()
@@ -146,11 +134,7 @@ final class SessionRecorder: ObservableObject {
               let mot = motionRef,
               let ctx = contextRef else { return }
 
-        let track = loc.trackPoints
-        draft.routeLatitudes  = track.map(\.coordinate.latitude)
-        draft.routeLongitudes = track.map(\.coordinate.longitude)
-        draft.routeSpeeds     = track.map(\.speedMps)
-        draft.routeAltitudes  = track.map(\.altitudeM)
+        draft.route = RouteSamples(track: loc.trackPoints)
 
         if let stats = mot.sessionStats {
             draft.startDate       = stats.startDate
@@ -160,11 +144,8 @@ final class SessionRecorder: ObservableObject {
             draft.avgSpeedMps     = stats.avgSpeedMps
         }
 
-        draft.rawFwd        = mot.rawSessionFwd
-        draft.rawLat        = mot.rawSessionLat
-        draft.rawVert       = mot.rawSessionVert
-        draft.ggScatterLat  = mot.ggSamples.map(\.lat)
-        draft.ggScatterFwd  = mot.ggSamples.map(\.fwd)
+        draft.sensors = SensorSamples(fwd: mot.rawSessionFwd, lat: mot.rawSessionLat, vert: mot.rawSessionVert,
+                                      ggLat: mot.ggSamples.map(\.lat), ggFwd: mot.ggSamples.map(\.fwd))
         draft.draftUpdatedAt = Date()
 
         try? ctx.save()

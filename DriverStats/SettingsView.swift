@@ -5,12 +5,11 @@
 //  Created by Pierce Oxley on 7/6/26.
 //
 
-import SwiftData
 import SwiftUI
 
 struct SettingsView: View {
     @Bindable var motion: MotionManager
-    @Environment(\.modelContext) private var modelContext
+    @Environment(DriveLibrary.self) private var library
     @AppStorage("ds.autoPause") private var autoPause: Bool = true
     @AppStorage("ds.backgroundRecording") private var backgroundRecording: Bool = false
     @AppStorage("ds.showDrivingScore") private var showDrivingScore: Bool = true
@@ -317,8 +316,8 @@ struct SettingsView: View {
                 .foregroundStyle(Color(.label))
             }
             .onAppear {
-                thumbnailCacheSize = RouteSnapshotCache.shared.diskSizeBytes
-                statsCacheSize = StatsCache.shared.diskSizeBytes
+                Task { thumbnailCacheSize = await Task.detached { RouteSnapshotCache.shared.diskSizeBytes }.value }
+                statsCacheSize = StatsCache.diskSizeBytes
             }
 
             // MARK: Danger Zone
@@ -386,7 +385,7 @@ struct SettingsView: View {
         }
         .alert("Clear Stats Cache?", isPresented: $showClearStatsConfirmation) {
             Button("Clear", role: .destructive) {
-                StatsCache.shared.clear()
+                StatsCache.clear()
                 statsCacheSize = 0
             }
             Button("Cancel", role: .cancel) {}
@@ -396,29 +395,21 @@ struct SettingsView: View {
     }
 
     private func recomputeAllSessions() async {
-        let descriptor = FetchDescriptor<DriveSession>()
-        guard let sessions = try? modelContext.fetch(descriptor) else { return }
-        for session in sessions {
-            session.recompute(
-                hardThreshold: motion.hardThresholdG,
-                surfaceThreshold: motion.surfaceThresholdG,
-                autoSmooth: motion.autoSmooth,
-                smoothWindowSeconds: motion.autoSmoothWindowSeconds,
-                suppressVertical: motion.suppressVerticalEvents
-            )
-            session.recomputeSurfaceEvents(threshold: motion.surfaceThresholdG)
-            await Task.yield()
-        }
-        StatsCache.shared.clear()
-        try? modelContext.save()
+        let settings = AnalysisSettings(
+            hardThreshold: motion.hardThresholdG, surfaceThreshold: motion.surfaceThresholdG,
+            autoSmooth: motion.autoSmooth, smoothWindowSeconds: motion.autoSmoothWindowSeconds,
+            suppressVertical: motion.suppressVerticalEvents)
+        // A drive still being recorded is skipped: its stats are written when it is finished.
+        await StoreMaintenance(container: library.container).recompute(library.drives.filter { !$0.isDraft }, settings)
+        await library.reload()
     }
 
     private func eraseAllDrives() {
-        let descriptor = FetchDescriptor<DriveSession>()
-        guard let sessions = try? modelContext.fetch(descriptor) else { return }
-        sessions.forEach { modelContext.delete($0) }
         RouteSnapshotCache.shared.clearAll()
-        StatsCache.shared.clear()
-        try? modelContext.save()
+        StatsCache.clear()
+        Task {
+            await StoreMaintenance(container: library.container).deleteAllDrives()
+            await library.reload()
+        }
     }
 }

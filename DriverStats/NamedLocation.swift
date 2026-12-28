@@ -26,8 +26,18 @@ final class NamedLocation {
 
     /// Returns true if the given coordinate falls within this location's radius.
     func contains(_ coordinate: CLLocationCoordinate2D) -> Bool {
+        // A degree of latitude is never less than 110.5 km, so most places can be ruled out before
+        // allocating two CLLocations for the exact test.
+        if abs(coordinate.latitude - latitude) * 110_500 > radius { return false }
         let point  = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
         let center = CLLocation(latitude: latitude, longitude: longitude)
         return point.distance(from: center) <= radius
+    }
+}
+
+extension Sequence where Element == NamedLocation {
+    /// Name of the most specific (smallest-radius) location containing the coordinate.
+    func name(for coordinate: CLLocationCoordinate2D) -> String? {
+        filter { $0.contains(coordinate) }.min { $0.radius < $1.radius }?.name
     }
 }

@@ -36,17 +36,19 @@ struct SessionResultsView: View {
 
     @State private var didSave = false
     @State private var isSaving = false
+    @State private var detail: DriveDetail
+
+    init(result: SessionResult) {
+        self.result = result
+        _detail = State(initialValue: DriveDetail(result))
+    }
 
     var body: some View {
         NavigationStack {
             DriveSessionContent(
-                track: result.track,
-                peakEvents: result.peakEvents,
+                detail: detail,
                 stats: result.stats,
-                ggSamples: result.ggSamples,
-                lapSplits: result.lapSplits,
-                rawFwd: result.rawFwd,
-                rawLat: result.rawLat
+                lapSplits: result.lapSplits
             )
             .navigationTitle("Drive Summary")
             .navigationBarTitleDisplayMode(.inline)
@@ -75,24 +77,9 @@ struct SessionResultsView: View {
                 isSaving = true
                 Task {
                     await geocodePlaceNames(session: session, start: startCoord, end: endCoord)
+                    try? modelContext.save()
                     await fillRouteGaps(session: session, context: modelContext)
                     await precacheThumbnails(for: session, scale: scale)
-                    // Precompute aggregate stats so the History tab loads instantly
-                    let allSessions = (try? modelContext.fetch(
-                        FetchDescriptor<DriveSession>(sortBy: [SortDescriptor(\.startDate, order: .reverse)])
-                    )) ?? []
-                    let statsKey = StatsCache.key(for: allSessions)
-                    if StatsCache.shared.memoryLoad(key: statsKey) == nil {
-                        let t0 = CFAbsoluteTimeGetCurrent()
-                        print("[Diag][SessionResults] precomputing stats for \(allSessions.count) sessions...")
-                        let snapshots = allSessions.map { $0.statsSnapshot }
-                        print("[Diag][SessionResults] snapshot done in \(String(format: "%.1f", (CFAbsoluteTimeGetCurrent()-t0)*1000)) ms")
-                        let built = await Task.detached(priority: .background) {
-                            CachedStats.build(from: snapshots)
-                        }.value
-                        print("[Diag][SessionResults] build done, total=\(String(format: "%.1f", (CFAbsoluteTimeGetCurrent()-t0)*1000)) ms")
-                        StatsCache.shared.save(built, key: statsKey)
-                    }
                     isSaving = false
                 }
             }
@@ -106,8 +93,8 @@ struct SessionResultsView: View {
         let descriptor = FetchDescriptor<NamedLocation>()
         let namedLocations = (try? modelContext.fetch(descriptor)) ?? []
 
-        let namedStart = namedLocationName(for: start, in: namedLocations)
-        let namedEnd = namedLocationName(for: end, in: namedLocations)
+        let namedStart = namedLocations.name(for: start)
+        let namedEnd = namedLocations.name(for: end)
 
         if namedStart != nil && namedEnd != nil {
             session.startPlaceName = namedStart
@@ -126,11 +113,6 @@ struct SessionResultsView: View {
         }
     }
 
-    private func namedLocationName(for coordinate: CLLocationCoordinate2D,
-                                   in locations: [NamedLocation]) -> String? {
-        locations.filter { $0.contains(coordinate) }.min(by: { $0.radius < $1.radius })?.name
-    }
-
     private func reverseName(coordinate: CLLocationCoordinate2D) async -> String? {
         let location = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
         guard let request = MKReverseGeocodingRequest(location: location) else { return nil }
@@ -145,6 +127,29 @@ struct SessionResultsView: View {
 
 // MARK: - Saved session detail (opened from History)
 
+/// Opens one drive's full recording only when its screen is actually shown.
+struct DriveDetailScreen: View {
+    let id: RowID
+    @Environment(DriveLibrary.self) private var library
+    @Environment(\.modelContext) private var modelContext
+    @State private var session: DriveSession?
+    @State private var isMissing = false
+
+    var body: some View {
+        if let session {
+            DriveSessionView(session: session)
+        } else if isMissing {
+            ContentUnavailableView("Drive not available", systemImage: "car.fill",
+                                   description: Text("This drive may have been deleted on another device."))
+        } else {
+            Color(.systemGroupedBackground).ignoresSafeArea().onAppear {
+                session = library.session(id, in: modelContext)
+                isMissing = session == nil
+            }
+        }
+    }
+}
+
 struct DriveSessionView: View {
     let session: DriveSession
     @Environment(\.dismiss) private var dismiss
@@ -155,32 +160,24 @@ struct DriveSessionView: View {
     @State private var renamingStart = false
     @State private var renamingEnd = false
     @State private var pendingPlaceName = ""
+    @State private var detail: DriveDetail
     private var stats: SessionStats { SessionStats(restoringFrom: session) }
 
-    private var startCoordinate: CLLocationCoordinate2D? {
-        guard let lat = session.routeLatitudes.first,
-              let lon = session.routeLongitudes.first else { return nil }
-        return CLLocationCoordinate2D(latitude: lat, longitude: lon)
-    }
-
-    private var endCoordinate: CLLocationCoordinate2D? {
-        guard let lat = session.routeLatitudes.last,
-              let lon = session.routeLongitudes.last else { return nil }
-        return CLLocationCoordinate2D(latitude: lat, longitude: lon)
+    init(session: DriveSession) {
+        self.session = session
+        _detail = State(initialValue: DriveDetail(session))
     }
 
     var body: some View {
         DriveSessionContent(
-            track: session.routePoints,
-            peakEvents: session.peakEventsRestored,
+            detail: detail,
             stats: stats,
-            ggSamples: session.ggPointsStored,
             lapSplits: session.lapSplitSeconds,
             dataSize: session.estimatedSizeBytes,
-            rawFwd: session.rawFwd,
-            rawLat: session.rawLat,
             driveMode: session.driveMode
         )
+        // Gap filling can add route points in the background after a drive is saved.
+        .onChange(of: session.routePointCount) { detail = DriveDetail(session) }
         .navigationTitle(session.routeLabel ?? "Drive Summary")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -198,7 +195,7 @@ struct DriveSessionView: View {
                                 Label(mode.label, systemImage: mode.sfSymbol).tag(mode)
                             }
                         }
-                        if session.routeLatitudes.count >= 2 {
+                        if detail.track.count >= 2 {
                             Divider()
                             Button {
                                 pendingPlaceName = session.startPlaceName ?? ""
@@ -224,7 +221,7 @@ struct DriveSessionView: View {
                                 Label("Save End as Named Location", systemImage: "mappin.circle.fill")
                             }
                         }
-                        if session.routeLatitudes.count >= 4 {
+                        if detail.track.count >= 4 {
                             Divider()
                             Button {
                                 showingSplitSheet = true
@@ -239,13 +236,13 @@ struct DriveSessionView: View {
             }
         }
         .sheet(isPresented: $showingSplitSheet) {
-            SplitSessionSheet(session: session, onSplitComplete: { dismiss() })
+            SplitSessionSheet(session: session, detail: detail, onSplitComplete: { dismiss() })
         }
         .sheet(isPresented: $showingNameStartSheet) {
-            NamedLocationFormView(existing: nil, initialCoordinate: startCoordinate)
+            NamedLocationFormView(existing: nil, initialCoordinate: session.startCoordinate)
         }
         .sheet(isPresented: $showingNameEndSheet) {
-            NamedLocationFormView(existing: nil, initialCoordinate: endCoordinate)
+            NamedLocationFormView(existing: nil, initialCoordinate: session.endCoordinate)
         }
         .alert("Rename Start Place", isPresented: $renamingStart) {
             TextField("Place name", text: $pendingPlaceName)
@@ -271,37 +268,27 @@ struct DriveSessionView: View {
 // MARK: - Shared visual content
 
 private struct DriveSessionContent: View {
-    let track: [RoutePoint]
-    let peakEvents: [PeakEvent]
+    let detail: DriveDetail
     let stats: SessionStats
-    let ggSamples: [GGPoint]
     var lapSplits: [Double] = []
     var dataSize: Int? = nil
-    var rawFwd: [Float] = []
-    var rawLat: [Float] = []
     var driveMode: DriveMode = .normal
 
     @AppStorage("ds.feltDirection") private var feltDirection: Bool = false
 
     @State private var showingFullscreenMap = false
-    @State private var scrubFraction: Double? = nil
+    @State private var scrub = ScrubState()
 
     private let G = 9.80665
 
     private var gmax: Double { max(stats.peakNetAccel * 1.3, 0.5) }
 
-    private var scrubCoordinate: CLLocationCoordinate2D? {
-        guard let frac = scrubFraction, track.count >= 2 else { return nil }
-        let idx = min(track.count - 1, max(0, Int(frac * Double(track.count))))
-        return track[idx].coordinate
-    }
-
     // Full scatter when available; fall back to 4 axis-peak markers for stored sessions.
     // Coordinates are in motion space; negate both axes for felt-direction display.
     private var ggPoints: [GGPoint] {
         let raw: [GGPoint]
-        if !ggSamples.isEmpty {
-            raw = ggSamples
+        if !detail.ggSamples.isEmpty {
+            raw = detail.ggSamples
         } else {
             guard stats.peakNetAccel > 0 else { return [] }
             raw = [
@@ -319,14 +306,11 @@ private struct DriveSessionContent: View {
         List {
 
             // Route map + speed legend
-            if track.count >= 2 {
+            if detail.track.count >= 2 {
                 Section {
                     VStack(spacing: 0) {
-                        RouteMapView(track: track, peakEvents: peakEvents,
-                                     showSurfaceEvents: false,
-                                     scrubCoordinate: scrubCoordinate,
-                                     trackColor: driveMode != .normal ? driveMode.uiColor : nil,
-                                     onScrubFractionChanged: { scrubFraction = $0 })
+                        ScrubbableRouteMap(detail: detail, scrub: scrub,
+                                           trackColor: driveMode != .normal ? driveMode.uiColor : nil)
                             .frame(height: 200)
                             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                             .overlay(alignment: .topTrailing) {
@@ -346,12 +330,7 @@ private struct DriveSessionContent: View {
                 }
                 .sheet(isPresented: $showingFullscreenMap) {
                     NavigationStack {
-                        FullscreenRouteView(
-                            track: track,
-                            peakEvents: peakEvents,
-                            rawFwd: rawFwd,
-                            rawLat: rawLat
-                        )
+                        FullscreenRouteView(detail: detail)
                         .ignoresSafeArea(edges: .bottom)
                         .navigationTitle("Route")
                         .navigationBarTitleDisplayMode(.inline)
@@ -382,59 +361,29 @@ private struct DriveSessionContent: View {
             }
 
             // Speed + elevation charts
-            if !track.isEmpty {
-                let speeds = track.map { $0.speedMps * 3.6 }
+            if !detail.track.isEmpty {
                 Section {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack {
                             Text("Speed over time").font(.caption).foregroundStyle(.secondary)
                             Spacer()
-                            if let frac = scrubFraction, !speeds.isEmpty {
-                                let idx = min(speeds.count - 1, max(0, Int(frac * Double(speeds.count))))
-                                Text(String(format: "%.0f km/h", speeds[idx]))
-                                    .font(.system(.caption2, design: .monospaced))
-                                    .foregroundStyle(Color.accentColor)
-                            } else {
-                                Text(String(format: "max %.0f km/h", speeds.max() ?? 0))
-                                    .font(.system(.caption2, design: .monospaced)).foregroundStyle(.tertiary)
-                            }
+                            ScrubReadout(scrub: scrub, data: detail.speedsKph, format: "%.0f km/h", color: .accentColor,
+                                         idle: String(format: "max %.0f km/h", detail.maxSpeedKph))
                         }
-                        ScrubSpeedChart(data: speeds, color: .accentColor, showFill: true,
-                                        scrubFraction: $scrubFraction)
-                        if let frac = scrubFraction, !rawFwd.isEmpty, rawFwd.count == rawLat.count {
-                            let rawIdx = min(rawFwd.count - 1, max(0, Int(frac * Double(rawFwd.count))))
-                            HStack(spacing: 4) {
-                                Text(String(format: "%+.2f g", Double(rawFwd[rawIdx])))
-                                    .foregroundStyle(.blue)
-                                Text("fwd").foregroundStyle(.tertiary)
-                                Text("·").foregroundStyle(.quaternary)
-                                Text(String(format: "%+.2f g", Double(rawLat[rawIdx])))
-                                    .foregroundStyle(.orange)
-                                Text("lat").foregroundStyle(.tertiary)
-                            }
-                            .font(.system(.caption2, design: .monospaced))
+                        ScrubSpeedChart(series: detail.speedSeries, color: .accentColor, scrub: scrub)
+                        ScrubGForceReadout(detail: detail, scrub: scrub, spacing: 4)
                             .frame(maxWidth: .infinity, alignment: .center)
                             .padding(.top, 1)
-                        }
                     }
-                    let alts = smoothElevationGlitches(track.map { $0.altitudeM })
-                    if alts.contains(where: { $0 != 0 }) {
+                    if detail.hasElevation {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack {
                                 Text("Elevation").font(.caption).foregroundStyle(.secondary)
                                 Spacer()
-                                if let frac = scrubFraction, !alts.isEmpty {
-                                    let idx = min(alts.count - 1, max(0, Int(frac * Double(alts.count))))
-                                    Text(String(format: "%.0f m", alts[idx]))
-                                        .font(.system(.caption2, design: .monospaced))
-                                        .foregroundStyle(.green)
-                                } else {
-                                    Text(String(format: "+%.0f / −%.0f m", elevGain(alts), elevLoss(alts)))
-                                        .font(.system(.caption2, design: .monospaced)).foregroundStyle(.tertiary)
-                                }
+                                ScrubReadout(scrub: scrub, data: detail.altitudes, format: "%.0f m", color: .green,
+                                             idle: String(format: "+%.0f / −%.0f m", detail.elevationGain, detail.elevationLoss))
                             }
-                            ScrubSpeedChart(data: alts, color: .green, showFill: true,
-                                            zeroBased: false, scrubFraction: $scrubFraction)
+                            ScrubSpeedChart(series: detail.altitudeSeries, color: .green, scrub: scrub)
                         }
                     }
                 }
@@ -634,17 +583,6 @@ private struct DriveSessionContent: View {
     private func fm(_ v: Double, signed: Bool = false) -> String {
         signed ? String(format: "%+.2f m/s²", v * G) : String(format: "%.2f m/s²", v * G)
     }
-
-    private func elevGain(_ alts: [Double]) -> Double {
-        var g = 0.0
-        for i in 1..<alts.count where alts[i] > alts[i - 1] { g += alts[i] - alts[i - 1] }
-        return g
-    }
-    private func elevLoss(_ alts: [Double]) -> Double {
-        var l = 0.0
-        for i in 1..<alts.count where alts[i] < alts[i - 1] { l += alts[i - 1] - alts[i] }
-        return l
-    }
 }
 
 // MARK: - Elevation glitch suppression
@@ -653,7 +591,7 @@ private struct DriveSessionContent: View {
 /// from the preceding value AND recovers to within `threshold` metres within `windowSize`
 /// samples. The affected samples are replaced with linear interpolation between the last
 /// clean value before the spike and the first clean value after it.
-private func smoothElevationGlitches(_ alts: [Double],
+func smoothElevationGlitches(_ alts: [Double],
                                       threshold: Double = 15.0,
                                       windowSize: Int = 10) -> [Double] {
     guard alts.count > 2 else { return alts }
@@ -688,79 +626,32 @@ private func smoothElevationGlitches(_ alts: [Double],
 // MARK: - Fullscreen map with integrated scrubbing
 
 private struct FullscreenRouteView: View {
-    let track: [RoutePoint]
-    let peakEvents: [PeakEvent]
-    var rawFwd: [Float] = []
-    var rawLat: [Float] = []
-
-    @State private var scrubFraction: Double? = nil
-
-    private var speeds: [Double] { track.map { $0.speedMps * 3.6 } }
-    private var alts: [Double] { smoothElevationGlitches(track.map { $0.altitudeM }) }
-    private var hasElevation: Bool { alts.contains(where: { $0 != 0 }) }
-
-    private var scrubCoordinate: CLLocationCoordinate2D? {
-        guard let frac = scrubFraction, track.count >= 2 else { return nil }
-        let idx = min(track.count - 1, max(0, Int(frac * Double(track.count))))
-        return track[idx].coordinate
-    }
+    let detail: DriveDetail
+    @State private var scrub = ScrubState()
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            RouteMapView(
-                track: track,
-                peakEvents: peakEvents,
-                showSurfaceEvents: false,
-                scrubCoordinate: scrubCoordinate,
-                onScrubFractionChanged: { scrubFraction = $0 }
-            )
+            ScrubbableRouteMap(detail: detail, scrub: scrub)
 
             VStack(alignment: .leading, spacing: 6) {
-                // Speed chart
-                if !speeds.isEmpty {
+                if !detail.speedsKph.isEmpty {
                     HStack {
                         Text("Speed").font(.caption2).foregroundStyle(.tertiary)
                         Spacer()
-                        if let frac = scrubFraction {
-                            let sIdx = min(speeds.count - 1, max(0, Int(frac * Double(speeds.count))))
-                            Text(String(format: "%.0f km/h", speeds[sIdx]))
-                                .font(.system(.caption2, design: .monospaced))
-                                .foregroundStyle(Color.accentColor)
-                        }
+                        ScrubReadout(scrub: scrub, data: detail.speedsKph, format: "%.0f km/h", color: .accentColor)
                     }
-                    ScrubSpeedChart(data: speeds, color: .accentColor, showFill: true,
-                                    height: 40, scrubFraction: $scrubFraction)
+                    ScrubSpeedChart(series: detail.speedSeries, color: .accentColor, height: 40, scrub: scrub)
                 }
-
-                // Elevation chart
-                if hasElevation {
+                if detail.hasElevation {
                     HStack {
                         Text("Elevation").font(.caption2).foregroundStyle(.tertiary)
                         Spacer()
-                        if let frac = scrubFraction {
-                            let eIdx = min(alts.count - 1, max(0, Int(frac * Double(alts.count))))
-                            Text(String(format: "%.0f m", alts[eIdx]))
-                                .font(.system(.caption2, design: .monospaced))
-                                .foregroundStyle(.green)
-                        }
+                        ScrubReadout(scrub: scrub, data: detail.altitudes, format: "%.0f m", color: .green)
                     }
-                    ScrubSpeedChart(data: alts, color: .green, showFill: true,
-                                    height: 32, zeroBased: false, scrubFraction: $scrubFraction)
+                    ScrubSpeedChart(series: detail.altitudeSeries, color: .green, height: 32, scrub: scrub)
                 }
-
-                // G-force readout — appears only while scrubbing
-                if let frac = scrubFraction, !rawFwd.isEmpty, rawFwd.count == rawLat.count {
-                    let rIdx = min(rawFwd.count - 1, max(0, Int(frac * Double(rawFwd.count))))
-                    HStack(spacing: 6) {
-                        Text(String(format: "%+.2f g", Double(rawFwd[rIdx]))).foregroundStyle(.blue)
-                        Text("fwd").foregroundStyle(.tertiary)
-                        Text("·").foregroundStyle(.quaternary)
-                        Text(String(format: "%+.2f g", Double(rawLat[rIdx]))).foregroundStyle(.orange)
-                        Text("lat").foregroundStyle(.tertiary)
-                    }
-                    .font(.system(.caption2, design: .monospaced))
+                ScrubGForceReadout(detail: detail, scrub: scrub, spacing: 6)
                     .padding(.top, 2)
-                }
             }
             .padding(12)
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -770,10 +661,66 @@ private struct FullscreenRouteView: View {
     }
 }
 
+// MARK: - Scrub-dependent pieces
+// Only these small views read ScrubState, so only they update as the finger moves.
+
+private struct ScrubbableRouteMap: View {
+    let detail: DriveDetail
+    let scrub: ScrubState
+    var trackColor: UIColor? = nil
+
+    var body: some View {
+        RouteMapView(track: detail.track, peakEvents: detail.peakEvents, showSurfaceEvents: false,
+                     scrubCoordinate: detail.coordinate(at: scrub.fraction), trackColor: trackColor,
+                     onScrubFractionChanged: { scrub.fraction = $0 })
+    }
+}
+
+private struct ScrubReadout: View {
+    let scrub: ScrubState
+    let data: [Double]
+    let format: String
+    let color: Color
+    var idle: String? = nil
+
+    var body: some View {
+        Group {
+            if let fraction = scrub.fraction, let value = DriveDetail.value(data, at: fraction) {
+                Text(String(format: format, value)).foregroundStyle(color)
+            } else if let idle {
+                Text(idle).foregroundStyle(.tertiary)
+            }
+        }
+        .font(.system(.caption2, design: .monospaced))
+    }
+}
+
+/// G-force readout — appears only while scrubbing.
+private struct ScrubGForceReadout: View {
+    let detail: DriveDetail
+    let scrub: ScrubState
+    let spacing: CGFloat
+
+    var body: some View {
+        if let fraction = scrub.fraction, detail.rawFwd.count == detail.rawLat.count,
+           let fwd = DriveDetail.value(detail.rawFwd, at: fraction), let lat = DriveDetail.value(detail.rawLat, at: fraction) {
+            HStack(spacing: spacing) {
+                Text(String(format: "%+.2f g", Double(fwd))).foregroundStyle(.blue)
+                Text("fwd").foregroundStyle(.tertiary)
+                Text("·").foregroundStyle(.quaternary)
+                Text(String(format: "%+.2f g", Double(lat))).foregroundStyle(.orange)
+                Text("lat").foregroundStyle(.tertiary)
+            }
+            .font(.system(.caption2, design: .monospaced))
+        }
+    }
+}
+
 // MARK: - Split session sheet
 
 private struct SplitSessionSheet: View {
     let session: DriveSession
+    let detail: DriveDetail
     var onSplitComplete: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
@@ -782,8 +729,7 @@ private struct SplitSessionSheet: View {
     @State private var splitFraction: Double = 0.5
     @State private var isSplitting = false
 
-    private var routeCount: Int { session.routeLatitudes.count }
-    private var speeds: [Double] { session.routeSpeeds.map { $0 * 3.6 } }
+    private var routeCount: Int { detail.track.count }
 
     private var splitRouteIndex: Int {
         max(1, min(routeCount - 1, Int(splitFraction * Double(routeCount))))
@@ -794,19 +740,15 @@ private struct SplitSessionSheet: View {
 
     private var splitCoordinate: CLLocationCoordinate2D? {
         guard routeCount >= 2 else { return nil }
-        let idx = min(routeCount - 1, splitRouteIndex)
-        return CLLocationCoordinate2D(
-            latitude: session.routeLatitudes[idx],
-            longitude: session.routeLongitudes[idx]
-        )
+        return detail.track[min(routeCount - 1, splitRouteIndex)].coordinate
     }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                if session.routePoints.count >= 2 {
+                if routeCount >= 2 {
                     RouteMapView(
-                        track: session.routePoints,
+                        track: detail.track,
                         peakEvents: [],
                         showSurfaceEvents: false,
                         scrubCoordinate: splitCoordinate
@@ -819,7 +761,7 @@ private struct SplitSessionSheet: View {
                         Text("Drag chart or use slider to set split point")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        SplitPositionChart(data: speeds, splitFraction: $splitFraction)
+                        SplitPositionChart(series: detail.speedSeries, splitFraction: $splitFraction)
                     }
                     .padding(.horizontal, 20)
 
@@ -882,36 +824,16 @@ private struct SplitSessionSheet: View {
         let splitIdx = splitRouteIndex
 
         // Capture coordinates before the original is deleted
-        let firstLat = session.routeLatitudes.first
-        let firstLon = session.routeLongitudes.first
-        let lastLat  = session.routeLatitudes.last
-        let lastLon  = session.routeLongitudes.last
-        let splitLat = splitIdx < routeCount ? session.routeLatitudes[splitIdx] : nil
-        let splitLon = splitIdx < routeCount ? session.routeLongitudes[splitIdx] : nil
-
-        let startCoord = firstLat.flatMap { lat -> CLLocationCoordinate2D? in
-            firstLon.map { CLLocationCoordinate2D(latitude: lat, longitude: $0) }
-        }
-        let endCoord = lastLat.flatMap { lat -> CLLocationCoordinate2D? in
-            lastLon.map { CLLocationCoordinate2D(latitude: lat, longitude: $0) }
-        }
-        let midCoord = splitLat.flatMap { lat -> CLLocationCoordinate2D? in
-            splitLon.map { CLLocationCoordinate2D(latitude: lat, longitude: $0) }
-        }
+        let startCoord = detail.track.first?.coordinate
+        let endCoord = detail.track.last?.coordinate
+        let midCoord = splitIdx < routeCount ? detail.track[splitIdx].coordinate : nil
 
         let sessionA = DriveSession(splitting: session, at: splitIdx, isFirst: true)
         let sessionB = DriveSession(splitting: session, at: splitIdx, isFirst: false)
 
-        let ud = UserDefaults.standard
-        let hardT    = ud.object(forKey: "ds.hardThreshold")    as? Double ?? 0.3
-        let surfT    = ud.object(forKey: "ds.surfaceThreshold") as? Double ?? 0.4
-        let smooth   = ud.object(forKey: "ds.autoSmooth")       as? Bool   ?? true
-        let smoothW  = ud.object(forKey: "ds.autoSmoothWindow") as? Double ?? 0.5
-        let suppV    = ud.object(forKey: "ds.suppressVertical") as? Bool   ?? true
-        sessionA.recompute(hardThreshold: hardT, surfaceThreshold: surfT,
-                           autoSmooth: smooth, smoothWindowSeconds: smoothW, suppressVertical: suppV)
-        sessionB.recompute(hardThreshold: hardT, surfaceThreshold: surfT,
-                           autoSmooth: smooth, smoothWindowSeconds: smoothW, suppressVertical: suppV)
+        let settings = AnalysisSettings.stored()
+        sessionA.recompute(settings)
+        sessionB.recompute(settings)
 
         modelContext.insert(sessionA)
         modelContext.insert(sessionB)
@@ -929,25 +851,21 @@ private struct SplitSessionSheet: View {
 
             if let coord = midCoord {
                 let name: String?
-                if let n = splitPlaceName(for: coord, in: named) { name = n }
+                if let n = named.name(for: coord) { name = n }
                 else { name = await reversePlaceName(coordinate: coord) }
                 sessionA.endPlaceName   = name
                 sessionB.startPlaceName = name
             }
             if sessionA.startPlaceName == nil, let coord = startCoord {
-                if let n = splitPlaceName(for: coord, in: named) { sessionA.startPlaceName = n }
+                if let n = named.name(for: coord) { sessionA.startPlaceName = n }
                 else { sessionA.startPlaceName = await reversePlaceName(coordinate: coord) }
             }
             if sessionB.endPlaceName == nil, let coord = endCoord {
-                if let n = splitPlaceName(for: coord, in: named) { sessionB.endPlaceName = n }
+                if let n = named.name(for: coord) { sessionB.endPlaceName = n }
                 else { sessionB.endPlaceName = await reversePlaceName(coordinate: coord) }
             }
+            try? modelContext.save()
         }
-    }
-
-    private func splitPlaceName(for coordinate: CLLocationCoordinate2D,
-                                in locations: [NamedLocation]) -> String? {
-        locations.filter { $0.contains(coordinate) }.min(by: { $0.radius < $1.radius })?.name
     }
 
     private func reversePlaceName(coordinate: CLLocationCoordinate2D) async -> String? {
@@ -961,135 +879,104 @@ private struct SplitSessionSheet: View {
     }
 }
 
-// MARK: - Split position chart
+// MARK: - Charts
 
-private struct SplitPositionChart: View {
-    let data: [Double]
-    @Binding var splitFraction: Double
-    var height: CGFloat = 72
-
-    private var xMax: Int { max(1, data.count - 1) }
-    private var splitX: Int { min(xMax, max(0, Int(splitFraction * Double(xMax)))) }
-
-    private var decimated: [(index: Int, value: Double)] {
-        guard !data.isEmpty else { return [] }
-        let step = max(1, data.count / 300)
-        return Swift.stride(from: 0, to: data.count, by: step).map { (index: $0, value: data[$0]) }
-    }
-
-    private var yDomain: ClosedRange<Double> {
-        0...max((data.max() ?? 10) * 1.1, 10)
-    }
+/// The line and fill of a series. Equatable, so moving a marker over it never rebuilds the marks.
+private struct SeriesChart: View, Equatable {
+    let series: ChartSeries
+    let color: Color
 
     var body: some View {
-        Chart {
-            ForEach(decimated, id: \.index) { pt in
-                AreaMark(x: .value("i", pt.index), y: .value("v", pt.value))
-                    .foregroundStyle(Color.accentColor.opacity(0.12))
-                LineMark(x: .value("i", pt.index), y: .value("v", pt.value))
-                    .foregroundStyle(Color.accentColor)
-                    .lineStyle(StrokeStyle(lineWidth: 1.6))
-            }
-            RuleMark(x: .value("split", splitX))
-                .foregroundStyle(Color(.label).opacity(0.6))
-                .lineStyle(StrokeStyle(lineWidth: 2))
-                .annotation(position: .top, spacing: 2) {
-                    Image(systemName: "scissors")
-                        .font(.system(size: 10, weight: .medium))
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 2)
-                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 4))
-                }
+        Chart(series.points) { point in
+            AreaMark(x: .value("i", point.id), y: .value("v", point.value))
+                .foregroundStyle(color.opacity(0.12))
+            LineMark(x: .value("i", point.id), y: .value("v", point.value))
+                .foregroundStyle(color)
+                .lineStyle(StrokeStyle(lineWidth: 1.6))
         }
         .chartXAxis(.hidden)
         .chartYAxis(.hidden)
-        .chartYScale(domain: yDomain)
-        .chartXScale(domain: 0...xMax)
-        .frame(height: height)
-        .chartOverlay { _ in
-            GeometryReader { geo in
-                Color.clear.contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onChanged { drag in
-                                splitFraction = max(0.02, min(0.98, drag.location.x / geo.size.width))
-                            }
-                    )
-            }
+        .chartYScale(domain: series.yDomain)
+        .chartXScale(domain: 0...series.xMax)
+    }
+}
+
+/// Reports horizontal drags as a 0–1 fraction of the width.
+private struct DragSurface: View {
+    let onMove: (Double) -> Void
+    var onEnd: () -> Void = {}
+
+    var body: some View {
+        GeometryReader { geo in
+            Color.clear.contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { onMove($0.location.x / geo.size.width) }
+                        .onEnded { _ in onEnd() }
+                )
         }
     }
 }
 
-// MARK: - Interactive scrub speed chart
-
-private struct ScrubSpeedChart: View {
-    let data: [Double]
-    var color: Color = .accentColor
-    var showFill: Bool = true
-    var height: CGFloat = 56
-    /// When true (default), y axis starts at 0 — correct for speed.
-    /// When false, domain is computed from the data range — correct for elevation.
-    var zeroBased: Bool = true
-    @Binding var scrubFraction: Double?
-
-    private var decimated: [(index: Int, value: Double)] {
-        guard !data.isEmpty else { return [] }
-        let step = max(1, data.count / 300)
-        return Swift.stride(from: 0, to: data.count, by: step).map { (index: $0, value: data[$0]) }
-    }
-
-    private var yDomain: ClosedRange<Double> {
-        if zeroBased {
-            return 0 ... max((data.max() ?? 10) * 1.1, 10)
-        }
-        let mn = data.min() ?? 0
-        let mx = data.max() ?? 10
-        let pad = max((mx - mn) * 0.15, 5)
-        return (mn - pad) ... (mx + pad)
-    }
-
-    private var xMax: Int { max(1, data.count - 1) }
-
-    private var scrubDataIndex: Int? {
-        guard let frac = scrubFraction else { return nil }
-        return min(xMax, max(0, Int(frac * Double(xMax))))
-    }
+private struct SplitPositionChart: View {
+    let series: ChartSeries
+    @Binding var splitFraction: Double
 
     var body: some View {
-        Chart {
-            ForEach(decimated, id: \.index) { point in
-                if showFill {
-                    AreaMark(x: .value("i", point.index), y: .value("v", point.value))
-                        .foregroundStyle(color.opacity(0.12))
+        SeriesChart(series: series, color: .accentColor).equatable()
+            .overlay {
+                Chart {
+                    RuleMark(x: .value("split", min(series.xMax, max(0, Int(splitFraction * Double(series.xMax))))))
+                        .foregroundStyle(Color(.label).opacity(0.6))
+                        .lineStyle(StrokeStyle(lineWidth: 2))
+                        .annotation(position: .top, spacing: 2) {
+                            Image(systemName: "scissors")
+                                .font(.system(size: 10, weight: .medium))
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 2)
+                                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 4))
+                        }
                 }
-                LineMark(x: .value("i", point.index), y: .value("v", point.value))
-                    .foregroundStyle(color)
-                    .lineStyle(StrokeStyle(lineWidth: 1.6))
+                .chartXAxis(.hidden)
+                .chartYAxis(.hidden)
+                .chartXScale(domain: 0...series.xMax)
             }
-            if let sx = scrubDataIndex {
-                RuleMark(x: .value("scrub", sx))
-                    .foregroundStyle(Color(.label).opacity(0.45))
-                    .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [3, 3]))
+            .overlay { DragSurface(onMove: { splitFraction = max(0.02, min(0.98, $0)) }) }
+            .frame(height: 72)
+    }
+}
+
+private struct ScrubSpeedChart: View {
+    let series: ChartSeries
+    var color: Color = .accentColor
+    var height: CGFloat = 56
+    let scrub: ScrubState
+
+    var body: some View {
+        SeriesChart(series: series, color: color).equatable()
+            .overlay { ScrubMarker(scrub: scrub, xMax: series.xMax) }
+            .overlay {
+                DragSurface(onMove: { scrub.fraction = max(0, min(1, $0)) }, onEnd: { scrub.fraction = nil })
             }
-        }
-        .chartXAxis(.hidden)
-        .chartYAxis(.hidden)
-        .chartYScale(domain: yDomain)
-        .chartXScale(domain: 0...xMax)
-        .frame(height: height)
-        .chartOverlay { _ in
+            .frame(height: height)
+    }
+}
+
+private struct ScrubMarker: View {
+    let scrub: ScrubState
+    let xMax: Int
+
+    var body: some View {
+        if let fraction = scrub.fraction {
+            let position = Double(min(xMax, max(0, Int(fraction * Double(xMax))))) / Double(xMax)
             GeometryReader { geo in
-                Color.clear.contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onChanged { drag in
-                                scrubFraction = max(0, min(1, drag.location.x / geo.size.width))
-                            }
-                            .onEnded { _ in
-                                scrubFraction = nil
-                            }
-                    )
+                Path { p in
+                    p.move(to: CGPoint(x: geo.size.width * position, y: 0))
+                    p.addLine(to: CGPoint(x: geo.size.width * position, y: geo.size.height))
+                }
+                .stroke(Color(.label).opacity(0.45), style: StrokeStyle(lineWidth: 1.5, dash: [3, 3]))
             }
+            .allowsHitTesting(false)
         }
     }
 }

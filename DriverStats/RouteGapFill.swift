@@ -42,11 +42,9 @@ func roadRoute(
 // Saves the context if any gaps were filled.
 @MainActor
 func fillRouteGaps(session: DriveSession, context: ModelContext) async {
-    let lats   = session.routeLatitudes
-    let lons   = session.routeLongitudes
-    let speeds = session.routeSpeeds
-    let alts   = session.routeAltitudes
-    guard lats.count >= 2 else { return }
+    let route = session.route
+    let lats = route.lats, lons = route.lons, speeds = route.speeds, alts = route.alts
+    guard route.isLine else { return }
 
     var newLats: [Double]   = []
     var newLons: [Double]   = []
@@ -62,6 +60,10 @@ func fillRouteGaps(session: DriveSession, context: ModelContext) async {
 
         guard i + 1 < lats.count else { continue }
 
+        // Upper bound on the distance (a degree is at most 111.7 km). Real 1 Hz points are metres
+        // apart, so this skips the exact geodesic for all but actual gaps.
+        let bound = (abs(lats[i + 1] - lats[i]) + abs(lons[i + 1] - lons[i])) * 111_700
+        guard bound > gapFillThresholdM else { continue }
         let a = CLLocation(latitude: lats[i],     longitude: lons[i])
         let b = CLLocation(latitude: lats[i + 1], longitude: lons[i + 1])
         guard a.distance(from: b) > gapFillThresholdM else { continue }
@@ -93,9 +95,6 @@ func fillRouteGaps(session: DriveSession, context: ModelContext) async {
     }
 
     guard anyFilled else { return }
-    session.routeLatitudes  = newLats
-    session.routeLongitudes = newLons
-    session.routeSpeeds     = newSpeeds
-    session.routeAltitudes  = newAlts
+    session.route = RouteSamples(lats: newLats, lons: newLons, speeds: newSpeeds, alts: newAlts)
     try? context.save()
 }

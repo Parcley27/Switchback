@@ -30,30 +30,19 @@ private enum DurationFilter: String, CaseIterable, Hashable {
     }
 }
 
-// MARK: - History List (outer shell — owns @Query, applies .searchable)
+// MARK: - History List (outer shell — owns selection and dialogs, applies .searchable)
 
 struct HistoryView: View {
-    // Capped at 50 most-recent sessions to prevent OOM. Loading all sessions with
-    // external-storage arrays causes a 2-3 GB spike that crashes on older devices.
-    @Query private var sessions: [DriveSession]
+    @Environment(DriveLibrary.self) private var library
     @Query(sort: \Trip.createdDate, order: .reverse) private var trips: [Trip]
-
-    init() {
-        var descriptor = FetchDescriptor<DriveSession>(
-            sortBy: [SortDescriptor(\DriveSession.startDate, order: .reverse)]
-        )
-        descriptor.fetchLimit = 25
-        _sessions = Query(descriptor)
-    }
     @Environment(\.modelContext) private var modelContext
-    @Environment(MigrationState.self) private var migration
     @State private var editMode: EditMode = .inactive
-    @State private var selection: Set<PersistentIdentifier> = []
+    @State private var selection: Set<RowID> = []
     @State private var showMergeConfirmation = false
     @State private var pendingNewTrip: Trip? = nil
     @State private var showingTripNamePrompt = false
     @State private var pendingTripName = ""
-    @State private var quickTripSession: DriveSession? = nil
+    @State private var quickTripSession: RowID? = nil
 
     // Search & filter
     @State private var searchText: String = ""
@@ -68,7 +57,7 @@ struct HistoryView: View {
 
     var body: some View {
         HistoryListContent(
-            sessions: sessions,
+            sessions: library.drives,
             trips: trips,
             searchText: $searchText,
             activeTimeFilter: $activeTimeFilter,
@@ -80,21 +69,21 @@ struct HistoryView: View {
             editMode: $editMode,
             selection: $selection,
             onNewTripFromSession: { session in
-                quickTripSession = session
+                quickTripSession = session.id
                 pendingTripName = ""
                 showingTripNamePrompt = true
             }
         )
         .background(Color(.systemGroupedBackground).ignoresSafeArea())
         .overlay {
-            if !migration.isComplete {
+            if !library.isLoaded {
                 Color(.systemGroupedBackground)
                     .ignoresSafeArea()
                     .overlay { ProgressView() }
                     .transition(.opacity)
             }
         }
-        .animation(.easeOut(duration: 0.3), value: migration.isComplete)
+        .animation(.easeOut(duration: 0.3), value: library.isLoaded)
         .navigationTitle("History")
         .searchable(text: $searchText, prompt: "Search drives…")
         .toolbar {
@@ -122,7 +111,7 @@ struct HistoryView: View {
                         }
                     }
                 }
-                .disabled(sessions.isEmpty)
+                .disabled(library.drives.isEmpty)
             }
         }
         .alert("Merge 2 Drives?", isPresented: $showMergeConfirmation) {
@@ -160,9 +149,9 @@ struct HistoryView: View {
 
     // MARK: - Merge logic
 
-    private var mergeCandidate: (DriveSession, DriveSession)? {
+    private var mergeCandidate: (DriveSummary, DriveSummary)? {
         guard selection.count == 2 else { return nil }
-        let picked = sessions.filter { selection.contains($0.persistentModelID) }
+        let picked = library.drives.filter { selection.contains($0.id) }
         guard picked.count == 2 else { return nil }
         let first  = picked[0].startDate <= picked[1].startDate ? picked[0] : picked[1]
         let second = picked[0].startDate <= picked[1].startDate ? picked[1] : picked[0]
@@ -173,7 +162,9 @@ struct HistoryView: View {
     }
 
     private func performMerge() {
-        guard let (first, second) = mergeCandidate else { return }
+        guard let (a, b) = mergeCandidate,
+              let first = library.session(a.id, in: modelContext),
+              let second = library.session(b.id, in: modelContext) else { return }
         // If both sessions belong to the same trip, keep the merged result in that trip
         let sharedTrip: Trip?
         if let t1 = first.trip, let t2 = second.trip, t1.persistentModelID == t2.persistentModelID {
@@ -182,14 +173,7 @@ struct HistoryView: View {
             sharedTrip = nil
         }
         let merged = DriveSession(merging: first, with: second)
-        let ud = UserDefaults.standard
-        merged.recompute(
-            hardThreshold:       (ud.object(forKey: "ds.hardThreshold")    as? Double) ?? 0.3,
-            surfaceThreshold:    (ud.object(forKey: "ds.surfaceThreshold") as? Double) ?? 0.4,
-            autoSmooth:          (ud.object(forKey: "ds.autoSmooth")       as? Bool)   ?? true,
-            smoothWindowSeconds: (ud.object(forKey: "ds.autoSmoothWindow") as? Double) ?? 0.5,
-            suppressVertical:    (ud.object(forKey: "ds.suppressVertical") as? Bool)   ?? true
-        )
+        merged.recompute(.stored())
         modelContext.insert(merged)
         merged.trip = sharedTrip
         modelContext.delete(first)
@@ -206,11 +190,11 @@ struct HistoryView: View {
         let trip = Trip(name: trimmed.isEmpty ? "Trip" : trimmed)
         modelContext.insert(trip)
         if let single = quickTripSession {
-            single.trip = trip
+            library.session(single, in: modelContext)?.trip = trip
             quickTripSession = nil
         } else {
             guard selection.count >= 2 else { return }
-            let picked = sessions.filter { selection.contains($0.persistentModelID) }
+            let picked = selection.compactMap { library.session($0, in: modelContext) }
             guard picked.count >= 2 else { return }
             for session in picked { session.trip = trip }
             selection.removeAll()
@@ -224,7 +208,7 @@ struct HistoryView: View {
 // MARK: - History list content (child — can read isSearching)
 
 private struct HistoryListContent: View {
-    let sessions: [DriveSession]
+    let sessions: [DriveSummary]
     let trips: [Trip]
     @Binding var searchText: String
     @Binding var activeTimeFilter: TimeFilter?
@@ -234,27 +218,19 @@ private struct HistoryListContent: View {
     @Binding var customStartDate: Date
     @Binding var customEndDate: Date
     @Binding var editMode: EditMode
-    @Binding var selection: Set<PersistentIdentifier>
-    var onNewTripFromSession: (DriveSession) -> Void = { _ in }
+    @Binding var selection: Set<RowID>
+    var onNewTripFromSession: (DriveSummary) -> Void = { _ in }
 
     @Environment(\.modelContext) private var modelContext
     @Environment(\.isSearching) private var isSearching
+    @Environment(DriveLibrary.self) private var library
 
     private var isFiltering: Bool {
         isSearching || !searchText.isEmpty || activeTimeFilter != nil || activeDurationFilter != nil || useCustomRange
     }
 
-    private var filteredSessions: [DriveSession] {
-        var result = sessions
-
-        if !searchText.isEmpty {
-            let query = searchText.lowercased()
-            result = result.filter { session in
-                let label = session.routeLabel?.lowercased() ?? ""
-                let dateStr = session.startDate.formatted(date: .abbreviated, time: .shortened).lowercased()
-                return label.contains(query) || dateStr.contains(query)
-            }
-        }
+    private var filteredSessions: [DriveSummary] {
+        var result = searchText.isEmpty ? sessions : library.search(searchText)
 
         if let timeFilter = activeTimeFilter {
             let cal = Calendar.current
@@ -287,51 +263,46 @@ private struct HistoryListContent: View {
 
     private struct DriveGroup {
         let header: String
-        let sessions: [DriveSession]
+        let sessions: ArraySlice<DriveSummary>
     }
 
+    /// `sessions` is sorted newest first, so each group is a contiguous slice whose end is found
+    /// by binary search rather than by comparing every drive.
     private var driveGroups: [DriveGroup] {
         let cal = Calendar.current
         let now = Date()
-        // Pre-compute boundaries once — avoids repeated Calendar calls per session
         let todayStart     = cal.startOfDay(for: now)
         let yesterdayStart = cal.date(byAdding: .day,   value: -1, to: todayStart) ?? todayStart
         let weekCutoff     = cal.date(byAdding: .day,   value: -7, to: now) ?? now
         let monthCutoff    = cal.date(byAdding: .month, value: -1, to: now) ?? now
-        var today: [DriveSession] = []
-        var yesterday: [DriveSession] = []
-        var thisWeek: [DriveSession] = []
-        var thisMonth: [DriveSession] = []
-        var older: [DriveSession] = []
-        for session in filteredSessions {
-            let d = session.startDate
-            if d >= todayStart          { today.append(session) }
-            else if d >= yesterdayStart { yesterday.append(session) }
-            else if d >= weekCutoff     { thisWeek.append(session) }
-            else if d >= monthCutoff    { thisMonth.append(session) }
-            else                        { older.append(session) }
-        }
+        let cutoffs = [("Today", todayStart), ("Yesterday", yesterdayStart), ("This Week", weekCutoff),
+                       ("This Month", monthCutoff), ("Earlier", Date.distantPast)]
         var groups: [DriveGroup] = []
-        if !today.isEmpty     { groups.append(DriveGroup(header: "Today",      sessions: today)) }
-        if !yesterday.isEmpty { groups.append(DriveGroup(header: "Yesterday",  sessions: yesterday)) }
-        if !thisWeek.isEmpty  { groups.append(DriveGroup(header: "This Week",  sessions: thisWeek)) }
-        if !thisMonth.isEmpty { groups.append(DriveGroup(header: "This Month", sessions: thisMonth)) }
-        if !older.isEmpty     { groups.append(DriveGroup(header: "Earlier",    sessions: older)) }
+        var from = 0
+        for (header, cutoff) in cutoffs {
+            var low = from, high = sessions.count
+            while low < high {
+                let mid = (low + high) / 2
+                if sessions[mid].startDate >= cutoff { low = mid + 1 } else { high = mid }
+            }
+            if low > from { groups.append(DriveGroup(header: header, sessions: sessions[from..<low])) }
+            from = low
+        }
         return groups
     }
 
     @ViewBuilder
-    private func driveRow(for session: DriveSession) -> some View {
-        NavigationLink(destination: DriveSessionView(session: session)) {
+    private func driveRow(for session: DriveSummary) -> some View {
+        NavigationLink(destination: DriveDetailScreen(id: session.id)) {
             SessionCardView(session: session)
         }
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
         .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
         .contextMenu {
-            if let existingTrip = session.trip {
+            if let tripID = session.tripID, let existingTrip = trips.first(where: { $0.persistentModelID.rowID == tripID }) {
                 Button(role: .destructive) {
-                    session.trip = nil
+                    library.session(session.id, in: modelContext)?.trip = nil
                     try? modelContext.save()
                 } label: {
                     Label("Remove from \"\(existingTrip.name)\"",
@@ -347,7 +318,7 @@ private struct HistoryListContent: View {
                     Menu("Add to Trip") {
                         ForEach(trips) { trip in
                             Button(trip.name) {
-                                session.trip = trip
+                                library.session(session.id, in: modelContext)?.trip = trip
                                 try? modelContext.save()
                             }
                         }
@@ -358,6 +329,7 @@ private struct HistoryListContent: View {
     }
 
     var body: some View {
+        let filtered = isFiltering ? filteredSessions : []
         if sessions.isEmpty {
             ScrollView {
                 ContentUnavailableView(
@@ -383,12 +355,9 @@ private struct HistoryListContent: View {
                 }
 
                 // Aggregate stats + smoothness trend
-                // HistoryStatsHeader is Equatable; SwiftUI skips re-evaluation while
-                // sessions are unchanged, so typing/filter/edit-mode changes don't
-                // re-run the O(n) aggregate scans.
                 if !isFiltering {
                     Section {
-                        HistoryStatsHeader(sessions: sessions)
+                        HistoryStatsHeader()
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.hidden)
                             .listRowInsets(EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16))
@@ -400,7 +369,7 @@ private struct HistoryListContent: View {
                     Section {
                         ForEach(trips) { trip in
                             NavigationLink(destination: TripView(trip: trip)) {
-                                TripCardView(trip: trip)
+                                TripCardView(trip: trip, summary: TripSummary(library.drives(inTrip: trip)))
                             }
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.hidden)
@@ -408,6 +377,7 @@ private struct HistoryListContent: View {
                         }
                         .onDelete { indexSet in
                             indexSet.forEach { modelContext.delete(trips[$0]) }
+                            try? modelContext.save()
                         }
                     } header: {
                         Text("Trips")
@@ -419,7 +389,7 @@ private struct HistoryListContent: View {
                 }
 
                 // Drive cards — date-grouped when not filtering, flat when filtering
-                if filteredSessions.isEmpty && isFiltering {
+                if filtered.isEmpty && isFiltering {
                     Section {
                         VStack(spacing: 14) {
                             ContentUnavailableView(
@@ -450,11 +420,11 @@ private struct HistoryListContent: View {
                     }
                 } else if isFiltering {
                     Section {
-                        ForEach(filteredSessions) { session in
+                        ForEach(filtered) { session in
                             driveRow(for: session)
                         }
                         .onDelete { indexSet in
-                            indexSet.forEach { modelContext.delete(filteredSessions[$0]) }
+                            library.delete(Set(indexSet.map { filtered[$0].id }), in: modelContext)
                         }
                     } header: {
                         HStack(spacing: 5) {
@@ -463,7 +433,7 @@ private struct HistoryListContent: View {
                                 .textCase(.uppercase)
                                 .foregroundStyle(.secondary)
                                 .tracking(0.3)
-                            Text("(\(filteredSessions.count))")
+                            Text("(\(filtered.count))")
                                 .font(.footnote)
                                 .foregroundStyle(.tertiary)
                         }
@@ -475,7 +445,7 @@ private struct HistoryListContent: View {
                                 driveRow(for: session)
                             }
                             .onDelete { indexSet in
-                                indexSet.forEach { modelContext.delete(group.sessions[$0]) }
+                                library.delete(Set(indexSet.map { group.sessions[group.sessions.startIndex + $0].id }), in: modelContext)
                             }
                         } header: {
                             Text(group.header)
@@ -496,26 +466,15 @@ private struct HistoryListContent: View {
 }
 
 // MARK: - Aggregate stats header
-// Equatable so SwiftUI can skip re-evaluation when sessions haven't changed.
-// Typing in the search bar, toggling filters, or changing edit selection do NOT
-// alter the sessions array, so the aggregate scans and trend chart are bypassed.
 
-private struct HistoryStatsHeader: View, Equatable {
-    let sessions: [DriveSession]
-
-    // Async-loaded state — persists across re-renders when Equatable check passes.
-    @State private var loadedStats: CachedStats? = nil
-    @State private var weeklyKm: Double = 0
-    @State private var weeklyTrend: [DriveSession] = []
-
-    static func == (lhs: HistoryStatsHeader, rhs: HistoryStatsHeader) -> Bool {
-        guard lhs.sessions.count == rhs.sessions.count else { return false }
-        return zip(lhs.sessions, rhs.sessions).allSatisfy { $0 === $1 }
-    }
-
-    private var statsKey: String { StatsCache.key(for: sessions) }
+private struct HistoryStatsHeader: View {
+    @Environment(DriveLibrary.self) private var library
 
     var body: some View {
+        let cutoff = Calendar.current.date(byAdding: .day, value: -7, to: Date()) ?? Date()
+        let week = library.drives.prefix { $0.startDate >= cutoff }.filter { !$0.isDraft }
+        let weeklyKm = week.reduce(0.0) { $0 + $1.totalDistanceM } / 1000
+        let weeklyTrend = Array(week.filter { $0.driveMode == .normal }.reversed())
         VStack(spacing: 18) {
             NavigationLink(destination: HistoryStatsView()) {
                 HStack {
@@ -528,7 +487,7 @@ private struct HistoryStatsHeader: View, Equatable {
             }
             .buttonStyle(.plain)
 
-            if let stats = loadedStats {
+            if let stats = library.stats {
                 LazyVGrid(
                     columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3),
                     spacing: 10
@@ -540,7 +499,7 @@ private struct HistoryStatsHeader: View, Equatable {
                              value: String(format: "%.2f", stats.bestPeakNet),
                              unit: "g")
                     StatCell(label: "All drives",
-                             value: "\(sessions.count)")
+                             value: "\(stats.driveCount)")
                     StatCell(label: "This week",
                              value: String(format: "%.0f", weeklyKm),
                              unit: "km")
@@ -594,49 +553,6 @@ private struct HistoryStatsHeader: View, Equatable {
                 }
             }
         }
-        .task(id: statsKey) {
-            await loadStatsAsync()
-        }
-    }
-
-    private func loadStatsAsync() async {
-        let key = statsKey
-        let t0 = CFAbsoluteTimeGetCurrent()
-        // Memory hit — instant, no I/O
-        if let fast = StatsCache.shared.memoryLoad(key: key) {
-            print("[Diag][Stats] memory-hit key=\(key) (\(String(format: "%.1f", (CFAbsoluteTimeGetCurrent()-t0)*1000)) ms)")
-            loadedStats = fast
-            updateWeekly()
-            return
-        }
-        // Disk hit — small JSON file, fast read on main thread
-        if let onDisk = StatsCache.shared.load(key: key) {
-            print("[Diag][Stats] disk-hit key=\(key) (\(String(format: "%.1f", (CFAbsoluteTimeGetCurrent()-t0)*1000)) ms)")
-            loadedStats = onDisk
-            updateWeekly()
-            return
-        }
-        // Full miss — snapshot sessions on main actor (scalar reads only), build off main thread
-        print("[Diag][Stats] MISS key=\(key) sessions=\(sessions.count) — snapshotting...")
-        let t1 = CFAbsoluteTimeGetCurrent()
-        let snapshots = sessions.map { $0.statsSnapshot }
-        print("[Diag][Stats] snapshot done in \(String(format: "%.1f", (CFAbsoluteTimeGetCurrent()-t1)*1000)) ms — building...")
-        let result = await Task.detached(priority: .userInitiated) {
-            CachedStats.build(from: snapshots)
-        }.value
-        print("[Diag][Stats] build done, total=\(String(format: "%.1f", (CFAbsoluteTimeGetCurrent()-t0)*1000)) ms")
-        StatsCache.shared.save(result, key: key)
-        loadedStats = result
-        updateWeekly()
-    }
-
-    private func updateWeekly() {
-        let cutoff = Calendar.current.date(byAdding: .day, value: -7, to: Date()) ?? Date()
-        weeklyKm = sessions.filter { $0.startDate > cutoff }
-            .reduce(0.0) { $0 + $1.totalDistanceM } / 1000
-        weeklyTrend = sessions
-            .filter { $0.driveMode == .normal && $0.startDate >= cutoff }
-            .sorted { $0.startDate < $1.startDate }
     }
 
     private func formatTotalDrivingTime(_ seconds: Double) -> String {
@@ -765,7 +681,7 @@ private struct DateRangePickerSheet: View {
 // MARK: - Drive card row
 
 private struct SessionCardView: View {
-    let session: DriveSession
+    let session: DriveSummary
     @AppStorage("ds.showDrivingScore") private var showDrivingScore = true
     @AppStorage("ds.geoLabels") private var geoLabels = true
 

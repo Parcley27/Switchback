@@ -11,7 +11,8 @@ import SwiftUI
 
 // MARK: - Snapshot cache (memory + disk)
 
-final class RouteSnapshotCache {
+// NSCache is thread-safe and the rest is immutable, so disk reads and decoding can leave the main thread.
+nonisolated final class RouteSnapshotCache: @unchecked Sendable {
     static let shared = RouteSnapshotCache()
     private init() {
         memory.countLimit = 200
@@ -32,23 +33,27 @@ final class RouteSnapshotCache {
         memory.object(forKey: key as NSString)
     }
 
-    // Disk-only check — does file I/O, call from a background context.
-    func diskImage(for key: String) -> UIImage? {
-        guard let url = diskURL(for: key),
-              let data = try? Data(contentsOf: url),
-              let img = UIImage(data: data) else { return nil }
+    /// Memory, then disk. Reads and decodes off the main thread, so scrolling never waits on a PNG.
+    @concurrent
+    func image(for key: String) async -> UIImage? {
+        if let hit = memoryImage(for: key) { return hit }
+        guard let url = diskURL(for: key), let data = try? Data(contentsOf: url),
+              let raw = UIImage(data: data) else { return nil }
+        let img = raw.preparingForDisplay() ?? raw
         memory.setObject(img, forKey: key as NSString)
         return img
     }
 
-    func image(for key: String) -> UIImage? {
-        memoryImage(for: key) ?? diskImage(for: key)
+    func hasImage(for key: String) -> Bool {
+        memoryImage(for: key) != nil || diskURL(for: key).map { FileManager.default.fileExists(atPath: $0.path) } == true
     }
 
     func store(_ image: UIImage, for key: String) {
         memory.setObject(image, forKey: key as NSString)
-        guard let url = diskURL(for: key), let data = image.pngData() else { return }
-        try? data.write(to: url, options: .atomic)
+        Task.detached(priority: .utility) { [self] in
+            guard let url = diskURL(for: key), let data = image.pngData() else { return }
+            try? data.write(to: url, options: .atomic)
+        }
     }
 
     func clearAll() {
@@ -61,7 +66,7 @@ final class RouteSnapshotCache {
 
     // Shared key used by both RouteThumbnailView and precacheThumbnails so they always
     // hit the same cache entry.
-    static func key(for session: DriveSession,
+    static func key(for session: DriveSummary,
                     size: CGSize = CGSize(width: 76, height: 70),
                     colorScheme: ColorScheme) -> String {
         let t  = Int(session.startDate.timeIntervalSinceReferenceDate)
@@ -81,7 +86,8 @@ final class RouteSnapshotCache {
 
     private func diskURL(for key: String) -> URL? {
         let hash = SHA256.hash(data: Data(key.utf8))
-        let hex = hash.compactMap { String(format: "%02x", $0) }.joined()
+        let digits = Array("0123456789abcdef".utf8)
+        let hex = String(decoding: hash.flatMap { [digits[Int($0 >> 4)], digits[Int($0 & 15)]] }, as: UTF8.self)
         return diskDir?.appendingPathComponent("\(hex).png")
     }
 }
@@ -147,34 +153,42 @@ func makeRouteThumbnail(
     }
 }
 
-// Renders both light and dark thumbnails for a session and stores them in the cache so the
-// History tab's RouteThumbnailView gets instant hits instead of building on first scroll.
-func precacheThumbnails(for session: DriveSession, scale: CGFloat) async {
-    guard session.totalDistanceM > 0 else { return }
-
-    // Prefer the compact inline polyline to avoid loading large external route arrays.
-    let coords: [CLLocationCoordinate2D]
-    let decoded = session.decodedThumbnailCoordinates()
-    if decoded.count >= 2 {
-        coords = decoded
-    } else {
-        let lats = session.routeLatitudes
-        let lons = session.routeLongitudes
-        guard lats.count >= 2, lats.count == lons.count else { return }
-        let step = max(1, lats.count / 150)
-        coords = stride(from: 0, to: lats.count, by: step).map {
-            CLLocationCoordinate2D(latitude: lats[$0], longitude: lons[$0])
+/// Returns the cached thumbnail, or renders and stores it. The other colour scheme is rendered
+/// in the background afterwards so it is ready whichever mode is used next.
+private func cachedThumbnail(
+    key: (ColorScheme) -> String, size: CGSize, scale: CGFloat, scheme: ColorScheme,
+    polylines: () async -> [(coords: [CLLocationCoordinate2D], color: UIColor)]
+) async -> UIImage? {
+    let cache = RouteSnapshotCache.shared
+    if let hit = await cache.image(for: key(scheme)) { return hit }
+    let lines = await polylines()
+    guard !lines.isEmpty,
+          let built = await makeRouteThumbnail(polylines: lines, size: size, scale: scale, colorScheme: scheme) else { return nil }
+    cache.store(built, for: key(scheme))
+    let other: ColorScheme = scheme == .dark ? .light : .dark
+    let otherKey = key(other)
+    if !cache.hasImage(for: otherKey) {
+        Task(priority: .background) {
+            if let alt = await makeRouteThumbnail(polylines: lines, size: size, scale: scale, colorScheme: other) {
+                cache.store(alt, for: otherKey)
+            }
         }
     }
+    return built
+}
 
-    let size  = CGSize(width: 76, height: 70)
-    let color = session.driveMode.uiColor
-
-    for scheme in [ColorScheme.light, ColorScheme.dark] {
-        let key = RouteSnapshotCache.key(for: session, size: size, colorScheme: scheme)
-        guard RouteSnapshotCache.shared.image(for: key) == nil else { continue }
+// Renders both light and dark thumbnails right after a drive is saved, so History has them ready.
+func precacheThumbnails(for session: DriveSession, scale: CGFloat) async {
+    guard session.totalDistanceM > 0, let id = session.persistentModelID.rowID else { return }
+    let drive = DriveSummary(session, id: id)
+    let coords = drive.thumbnailCoordinates
+    guard coords.count >= 2 else { return }
+    let size = CGSize(width: 76, height: 70)
+    for scheme in [ColorScheme.light, .dark] {
+        let key = RouteSnapshotCache.key(for: drive, size: size, colorScheme: scheme)
+        guard !RouteSnapshotCache.shared.hasImage(for: key) else { continue }
         if let img = await makeRouteThumbnail(
-            polylines: [(coords, color)], size: size, scale: scale, colorScheme: scheme) {
+            polylines: [(coords, drive.driveMode.uiColor)], size: size, scale: scale, colorScheme: scheme) {
             RouteSnapshotCache.shared.store(img, for: key)
         }
     }
@@ -182,88 +196,47 @@ func precacheThumbnails(for session: DriveSession, scale: CGFloat) async {
 
 // MARK: - RouteThumbnailView
 
-/// Displays a cached MKMapSnapshotter image for a single drive session.
+/// Displays a cached MKMapSnapshotter image for a single drive.
 /// Falls back to a placeholder while the snapshot is building.
 struct RouteThumbnailView: View {
-    let session: DriveSession
+    let session: DriveSummary
     var size: CGSize = CGSize(width: 76, height: 70)
 
     @Environment(\.displayScale) private var displayScale
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.modelContext) private var modelContext
     @State private var image: UIImage? = nil
 
-    private var cacheKey: String {
-        RouteSnapshotCache.key(for: session, size: size, colorScheme: colorScheme)
+    private func key(_ scheme: ColorScheme) -> String {
+        RouteSnapshotCache.key(for: session, size: size, colorScheme: scheme)
     }
 
     var body: some View {
-        // Check the memory cache synchronously so cached images appear on the
-        // first render pass — no spinner flash even after List cell recycling.
-        let displayImage = image ?? RouteSnapshotCache.shared.memoryImage(for: cacheKey)
-        Group {
-            if let img = displayImage {
-                Image(uiImage: img)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-            } else {
-                Color(.tertiarySystemFill)
-                    .overlay {
-                        if session.totalDistanceM > 0 {
-                            ProgressView().scaleEffect(0.7)
-                        }
-                    }
-            }
-        }
+        let cacheKey = key(colorScheme)
+        ThumbnailImage(image: image ?? RouteSnapshotCache.shared.memoryImage(for: cacheKey),
+                       isLoading: session.totalDistanceM > 0)
         .task(id: cacheKey) {
             guard session.totalDistanceM > 0 else { return }
-            // Check full cache (memory then disk). Memory was already displayed
-            // synchronously above, but we still need to set @State so future
-            // renders bypass the body-level lookup.
-            if let cached = RouteSnapshotCache.shared.image(for: cacheKey) {
-                image = cached; return
+            let coords = session.thumbnailCoordinates
+            guard coords.count >= 2 else { return }
+            image = await cachedThumbnail(key: key, size: size, scale: displayScale, scheme: colorScheme) {
+                [(coords, session.driveMode.uiColor)]
             }
-            // Prefer the compact inline polyline — avoids loading large external route arrays.
-            // For sessions recorded before this field existed, fall back to the full arrays
-            // and persist the compact polyline so future renders don't need to repeat this.
-            let coords: [CLLocationCoordinate2D]
-            let decoded = session.decodedThumbnailCoordinates()
-            if decoded.count >= 2 {
-                coords = decoded
-            } else {
-                let lats = session.routeLatitudes
-                let lons = session.routeLongitudes
-                guard lats.count >= 2, lats.count == lons.count else { return }
-                let step = max(1, lats.count / 150)
-                coords = stride(from: 0, to: lats.count, by: step).map {
-                    CLLocationCoordinate2D(latitude: lats[$0], longitude: lons[$0])
-                }
-                session.thumbnailPolyline = DriveSession.encodePolyline(lats: lats, lons: lons)
-                try? modelContext.save()
-            }
-            let scale = displayScale
-            let scheme = colorScheme
-            let color = session.driveMode.uiColor
-            let sz = size
-            let built = await makeRouteThumbnail(
-                polylines: [(coords, color)],
-                size: sz, scale: scale, colorScheme: scheme)
-            if let built {
-                RouteSnapshotCache.shared.store(built, for: cacheKey)
-                image = built
-                // Render the alternate color scheme in the background so it's
-                // ready on next launch regardless of which mode the user is in.
-                let altScheme: ColorScheme = scheme == .dark ? .light : .dark
-                let altKey = RouteSnapshotCache.key(for: session, size: sz, colorScheme: altScheme)
-                if RouteSnapshotCache.shared.diskImage(for: altKey) == nil {
-                    Task(priority: .background) {
-                        if let alt = await makeRouteThumbnail(
-                            polylines: [(coords, color)], size: sz, scale: scale, colorScheme: altScheme) {
-                            RouteSnapshotCache.shared.store(alt, for: altKey)
-                        }
-                    }
-                }
-            }
+        }
+    }
+}
+
+private struct ThumbnailImage: View {
+    let image: UIImage?
+    let isLoading: Bool
+
+    var body: some View {
+        if let image {
+            Image(uiImage: image)
+                .resizable()
+                .aspectRatio(contentMode: .fill)
+        } else {
+            Color(.tertiarySystemFill)
+                .overlay { if isLoading { ProgressView().scaleEffect(0.7) } }
         }
     }
 }
@@ -273,72 +246,31 @@ struct RouteThumbnailView: View {
 /// Displays a cached snapshot for all drives in a trip, each in their mode colour.
 struct TripThumbnailView: View {
     let trip: Trip
+    let drives: [DriveSummary]
     var size: CGSize = CGSize(width: 76, height: 70)
 
+    @Environment(DriveLibrary.self) private var library
     @Environment(\.displayScale) private var displayScale
     @Environment(\.colorScheme) private var colorScheme
     @State private var image: UIImage? = nil
 
-    private var cacheKey: String {
-        let maxTs = trip.sessionList.map { Int($0.startDate.timeIntervalSinceReferenceDate) }.max() ?? 0
-        let sig = "\(trip.sessionList.count):\(maxTs)"
-        let cs = colorScheme == .dark ? "dk" : "lt"
-        return "trip-\(trip.persistentModelID.hashValue)-[\(sig)]-\(Int(size.width))x\(Int(size.height))-\(cs)"
+    // Uses the trip's row number. hashValue is seeded differently on every launch, so keys built
+    // from it never matched the images already on disk.
+    private func key(_ scheme: ColorScheme) -> String {
+        let maxTs = drives.map { Int($0.startDate.timeIntervalSinceReferenceDate) }.max() ?? 0
+        let id = trip.persistentModelID.rowID?.key ?? 0
+        let cs = scheme == .dark ? "dk" : "lt"
+        return "trip-\(id)-[\(drives.count):\(maxTs)]-\(Int(size.width))x\(Int(size.height))-\(cs)"
     }
 
     var body: some View {
-        let displayImage = image ?? RouteSnapshotCache.shared.memoryImage(for: cacheKey)
-        Group {
-            if let img = displayImage {
-                Image(uiImage: img)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-            } else {
-                Color(.tertiarySystemFill)
-                    .overlay {
-                        if !trip.sessionList.isEmpty {
-                            ProgressView().scaleEffect(0.7)
-                        }
-                    }
-            }
-        }
+        let cacheKey = key(colorScheme)
+        ThumbnailImage(image: image ?? RouteSnapshotCache.shared.memoryImage(for: cacheKey), isLoading: !drives.isEmpty)
         .task(id: cacheKey) {
-            guard !trip.sessionList.isEmpty else { return }
-            let key = cacheKey  // capture once before any await
-            if let cached = RouteSnapshotCache.shared.image(for: key) {
-                image = cached; return
-            }
-            var polylines: [(coords: [CLLocationCoordinate2D], color: UIColor)] = []
-            for session in trip.orderedSessions {
-                let lats = session.routeLatitudes
-                let lons = session.routeLongitudes
-                guard lats.count >= 2, lats.count == lons.count else { continue }
-                let step = max(1, lats.count / 100)
-                let coords = stride(from: 0, to: lats.count, by: step).map {
-                    CLLocationCoordinate2D(latitude: lats[$0], longitude: lons[$0])
-                }
-                polylines.append((coords, session.driveMode.uiColor))
-            }
-            guard !polylines.isEmpty else { return }
-            let scale = displayScale
-            let scheme = colorScheme
-            let sz = size
-            let altScheme: ColorScheme = scheme == .dark ? .light : .dark
-            let currentSuffix = scheme == .dark ? "-dk" : "-lt"
-            let altSuffix = altScheme == .dark ? "-dk" : "-lt"
-            let altKey = key.hasSuffix(currentSuffix) ? String(key.dropLast(currentSuffix.count)) + altSuffix : key
-            let built = await makeRouteThumbnail(polylines: polylines, size: sz, scale: scale, colorScheme: scheme)
-            if let built {
-                RouteSnapshotCache.shared.store(built, for: key)
-                image = built
-                if RouteSnapshotCache.shared.diskImage(for: altKey) == nil {
-                    Task(priority: .background) {
-                        if let alt = await makeRouteThumbnail(
-                            polylines: polylines, size: sz, scale: scale, colorScheme: altScheme) {
-                            RouteSnapshotCache.shared.store(alt, for: altKey)
-                        }
-                    }
-                }
+            guard !drives.isEmpty else { return }
+            image = await cachedThumbnail(key: key, size: size, scale: displayScale, scheme: colorScheme) {
+                let routes = await library.routes(drives.map(\.id), maxPoints: 100)
+                return drives.compactMap { d in routes[d.id].map { ($0, d.driveMode.uiColor) } }
             }
         }
     }

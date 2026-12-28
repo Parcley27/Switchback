@@ -10,12 +10,13 @@ import SwiftData
 
 @main
 struct DriverStatsApp: App {
-    @State private var migration = MigrationState()
+    @State private var library = DriveLibrary(container: DriverStatsApp.sharedModelContainer)
 
-    var sharedModelContainer: ModelContainer = {
+    private static let sharedModelContainer: ModelContainer = {
         let schema = Schema([
             Item.self,
             DriveSession.self,
+            DriveRecording.self,
             NamedLocation.self,
             Trip.self,
         ])
@@ -50,8 +51,8 @@ struct DriverStatsApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView()
-                .environment(migration)
+                .environment(library)
         }
-        .modelContainer(sharedModelContainer)
+        .modelContainer(Self.sharedModelContainer)
     }
 }

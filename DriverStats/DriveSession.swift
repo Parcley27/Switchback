@@ -77,7 +77,11 @@ final class DriveSession {
     // MARK: Smoothness score (0–100)
     var smoothnessScore: Double = 0
 
-    // MARK: Route (parallel arrays — external so @Query doesn't load them into memory eagerly)
+    // MARK: Original recording arrays — READ-ONLY LEGACY
+    // Drives recorded before the packed format keep their data here untouched. SwiftData ignores
+    // .externalStorage on arrays and stores them inline at ~20 bytes per element, so never read
+    // these directly and never fetch many DriveSessions at once: use `route` / `sensors` / `events`
+    // for one drive and DriveLibrary for lists. New drives leave them empty.
     @Attribute(.externalStorage) var routeLatitudes: [Double] = []
     @Attribute(.externalStorage) var routeLongitudes: [Double] = []
     @Attribute(.externalStorage) var routeSpeeds: [Double] = []
@@ -128,11 +132,25 @@ final class DriveSession {
     //   Set true only when a session is written fresh (new insert) with external storage.
     var arraysExternalized: Bool = false
 
-    // surfaceEventsVersion: bumped to SurfaceEventsMigrationActor.currentVersion once this
-    // session's peak-event arrays reflect the latest surface-event detection pass. Lets the
-    // migration resume per-session across launches instead of restarting from session 0 every
-    // time the app is killed mid-pass.
+    // Set by earlier versions once a session had the latest surface-event pass. Current value lives
+    // on DriveRecording.
     var surfaceEventsVersion: Int = 0
+    static let currentSurfaceEventsVersion = 1
+
+    // MARK: Packed recording
+    // To-many because two devices can each upgrade the same drive before syncing; `recording` picks one.
+    @Relationship(deleteRule: .cascade, inverse: \DriveRecording.drive)
+    var recordings: [DriveRecording]? = nil
+
+    // Covers every light column, so SQLite can list drives without touching the rows themselves
+    // (which, for older drives, contain the full original arrays).
+    #Index<DriveSession>([\.isDraft], [
+        \.startDate, \.durationSeconds, \.stoppingTimeSeconds, \.totalDistanceM, \.stopCount,
+        \.maxSpeedMps, \.avgSpeedMps, \.avgMovingSpeedMps, \.smoothnessScore,
+        \.hardAccelCount, \.hardBrakingCount, \.hardCorneringCount, \.surfaceEventCount,
+        \.peakNetAccel, \.peakForward, \.peakBraking, \.peakRight, \.peakLeft, \.rmsNet, \.peakNetJerk,
+        \.driveModeRaw, \.startPlaceName, \.endPlaceName, \.isDraft,
+    ])
 
     // MARK: Compact thumbnail polyline
     // Pre-decimated Float32 lat/lon pairs (~400 B), stored inline in SQLite so
@@ -196,21 +214,15 @@ final class DriveSession {
             - 20 * hardPerMin
             - 30 * min(max(s.rmsNet, 0), 1)
             - 8  * min(max(s.peakNetJerk / 10, 0), 1)))
-        routeLatitudes = result.track.map(\.coordinate.latitude)
-        routeLongitudes = result.track.map(\.coordinate.longitude)
-        routeSpeeds = result.track.map(\.speedMps)
-        routeAltitudes = result.track.map(\.altitudeM)
-        ggScatterLat = result.ggSamples.map(\.lat)
-        ggScatterFwd = result.ggSamples.map(\.fwd)
-        rawFwd = result.rawFwd
-        rawLat = result.rawLat
-        rawVert = result.rawVert
-        peakEventTypes = result.peakEvents.map { $0.type.rawValue }
-        peakEventLats = result.peakEvents.map { $0.coordinate.latitude }
-        peakEventLons = result.peakEvents.map { $0.coordinate.longitude }
-        peakEventFormatted = result.peakEvents.map { $0.formatted }
-        lapSplitSeconds = result.lapSplits
-        thumbnailPolyline = DriveSession.encodePolyline(lats: routeLatitudes, lons: routeLongitudes)
+        route = RouteSamples(track: result.track)
+        sensors = SensorSamples(fwd: result.rawFwd, lat: result.rawLat, vert: result.rawVert,
+                                ggLat: result.ggSamples.map(\.lat), ggFwd: result.ggSamples.map(\.fwd))
+        events = EventSamples(types: result.peakEvents.map { $0.type.rawValue },
+                              lats: result.peakEvents.map { $0.coordinate.latitude },
+                              lons: result.peakEvents.map { $0.coordinate.longitude },
+                              text: result.peakEvents.map { $0.formatted })
+        setLapSplits(result.lapSplits)
+        refreshThumbnail()
         arraysMigrated = true
         arraysExternalized = true
     }
@@ -243,34 +255,25 @@ final class DriveSession {
         avgSpeedMps         = totalDur > 0 ? totalDist / totalDur : 0
         avgMovingSpeedMps   = totalDist / movingDur
 
-        // Route arrays
-        routeLatitudes      = first.routeLatitudes  + second.routeLatitudes
-        routeLongitudes     = first.routeLongitudes + second.routeLongitudes
-        routeSpeeds         = first.routeSpeeds     + second.routeSpeeds
-        routeAltitudes      = first.routeAltitudes  + second.routeAltitudes
-        thumbnailPolyline   = DriveSession.encodePolyline(lats: routeLatitudes, lons: routeLongitudes)
+        let r1 = first.route, r2 = second.route
+        route = RouteSamples(lats: r1.lats + r2.lats, lons: r1.lons + r2.lons,
+                             speeds: r1.speeds + r2.speeds, alts: r1.alts + r2.alts)
+        refreshThumbnail()
 
         // Place names
         startPlaceName      = first.startPlaceName
         endPlaceName        = second.endPlaceName
 
-        // G-G scatter
-        ggScatterLat        = first.ggScatterLat + second.ggScatterLat
-        ggScatterFwd        = first.ggScatterFwd + second.ggScatterFwd
-
-        // Raw sensor samples (recompute() derives all acceleration stats from these)
-        rawFwd              = first.rawFwd  + second.rawFwd
-        rawLat              = first.rawLat  + second.rawLat
-        rawVert             = first.rawVert + second.rawVert
-
-        // Peak event annotations
-        peakEventTypes      = first.peakEventTypes     + second.peakEventTypes
-        peakEventLats       = first.peakEventLats      + second.peakEventLats
-        peakEventLons       = first.peakEventLons      + second.peakEventLons
-        peakEventFormatted  = first.peakEventFormatted + second.peakEventFormatted
+        // Raw samples (recompute() derives all acceleration stats from these) and annotations
+        let s1 = first.sensors, s2 = second.sensors
+        sensors = SensorSamples(fwd: s1.fwd + s2.fwd, lat: s1.lat + s2.lat, vert: s1.vert + s2.vert,
+                                ggLat: s1.ggLat + s2.ggLat, ggFwd: s1.ggFwd + s2.ggFwd)
+        let e1 = first.events, e2 = second.events
+        events = EventSamples(types: e1.types + e2.types, lats: e1.lats + e2.lats,
+                              lons: e1.lons + e2.lons, text: e1.text + e2.text)
 
         // Lap splits (per-lap durations — concatenate directly)
-        lapSplitSeconds     = first.lapSplitSeconds + second.lapSplitSeconds
+        setLapSplits(first.lapSplitSeconds + second.lapSplitSeconds)
 
         // Seed peak stats — recompute() will replace the ones it covers
         peakForward     = max(first.peakForward,  second.peakForward)
@@ -289,8 +292,8 @@ final class DriveSession {
         peakNetJerk     = max(first.peakNetJerk,      second.peakNetJerk)
 
         // Weighted averages by sample count — recompute() replaces the ones it covers
-        let n1 = Double(max(1, first.rawFwd.count))
-        let n2 = Double(max(1, second.rawFwd.count))
+        let n1 = Double(max(1, s1.fwd.count))
+        let n2 = Double(max(1, s2.fwd.count))
         let nT = n1 + n2
         avgLongitudinalAbs     = (first.avgLongitudinalAbs     * n1 + second.avgLongitudinalAbs     * n2) / nT
         avgLateralAbs          = (first.avgLateralAbs          * n1 + second.avgLateralAbs          * n2) / nT
@@ -321,109 +324,45 @@ final class DriveSession {
     /// the earlier portion, `isFirst: false` for the later portion. Call `recompute(…)`
     /// immediately after inserting into the model context to derive accurate stats.
     init(splitting original: DriveSession, at routeIndex: Int, isFirst: Bool) {
-        let routeCount = max(1, original.routeLatitudes.count)
+        let whole = original.route, raw = original.sensors, marks = original.events
+        let routeCount = max(1, whole.count)
         let N          = max(1, min(routeIndex, routeCount - 1))
-        let rawCount   = original.rawFwd.count
-        let rawN       = rawCount > 0 ? Int(Double(N) / Double(routeCount) * Double(rawCount)) : 0
         let frac       = Double(N) / Double(routeCount)
+        let rawN       = raw.fwd.isEmpty ? 0 : Int(frac * Double(raw.fwd.count))
+        let ggN        = Int(frac * Double(raw.ggLat.count))
         let dt         = original.durationSeconds / Double(routeCount)
 
-        if isFirst {
-            let speeds      = Array(original.routeSpeeds.prefix(N))
-            let dur         = original.durationSeconds * frac
-            let dist        = speeds.reduce(0.0, +) * dt
-            let stoppedDur  = Double(speeds.filter { $0 < 0.5 }.count) * dt
+        func part<T>(_ a: [T], _ n: Int) -> [T] { isFirst ? Array(a.prefix(n)) : Array(a.dropFirst(n)) }
 
-            startDate           = original.startDate
-            durationSeconds     = dur
-            stoppingTimeSeconds = min(stoppedDur, dur)
-            stopCount           = Int((Double(original.stopCount) * frac).rounded())
-            totalDistanceM      = dist
-            maxSpeedMps         = speeds.max() ?? 0
-            avgSpeedMps         = dur > 0 ? dist / dur : 0
-            avgMovingSpeedMps   = dist / max(1, dur - stoppedDur)
+        let speeds     = part(whole.speeds, N)
+        let dur        = original.durationSeconds * (isFirst ? frac : 1 - frac)
+        let dist       = speeds.reduce(0.0, +) * dt
+        let stoppedDur = Double(speeds.count { $0 < 0.5 }) * dt
+        let firstStops = Int((Double(original.stopCount) * frac).rounded())
 
-            routeLatitudes      = Array(original.routeLatitudes.prefix(N))
-            routeLongitudes     = Array(original.routeLongitudes.prefix(N))
-            routeSpeeds         = speeds
-            routeAltitudes      = Array(original.routeAltitudes.prefix(N))
-            startPlaceName      = original.startPlaceName
-            endPlaceName        = nil
+        startDate           = isFirst ? original.startDate
+                                      : original.startDate.addingTimeInterval(original.durationSeconds * frac)
+        durationSeconds     = dur
+        stoppingTimeSeconds = min(stoppedDur, dur)
+        stopCount           = isFirst ? firstStops : max(0, original.stopCount - firstStops)
+        totalDistanceM      = dist
+        maxSpeedMps         = speeds.max() ?? 0
+        avgSpeedMps         = dur > 0 ? dist / dur : 0
+        avgMovingSpeedMps   = dist / max(1, dur - stoppedDur)
+        startPlaceName      = isFirst ? original.startPlaceName : nil
+        endPlaceName        = isFirst ? nil : original.endPlaceName
 
-            let ggN      = Int(frac * Double(original.ggScatterLat.count))
-            ggScatterLat = Array(original.ggScatterLat.prefix(ggN))
-            ggScatterFwd = Array(original.ggScatterFwd.prefix(ggN))
-
-            rawFwd  = Array(original.rawFwd.prefix(rawN))
-            rawLat  = Array(original.rawLat.prefix(rawN))
-            rawVert = Array(original.rawVert.prefix(rawN))
-
-            var types: [Int] = []; var eLats: [Double] = []
-            var eLons: [Double] = []; var fmts: [String] = []
-            let evN = min(original.peakEventTypes.count,
-                          min(original.peakEventLats.count,
-                              min(original.peakEventLons.count, original.peakEventFormatted.count)))
-            for i in 0..<evN
-            where DriveSession.nearestRouteIdx(lat: original.peakEventLats[i],
-                                               lon: original.peakEventLons[i],
-                                               lats: original.routeLatitudes,
-                                               lons: original.routeLongitudes) < N {
-                types.append(original.peakEventTypes[i])
-                eLats.append(original.peakEventLats[i])
-                eLons.append(original.peakEventLons[i])
-                fmts.append(original.peakEventFormatted[i])
-            }
-            peakEventTypes = types; peakEventLats = eLats
-            peakEventLons  = eLons; peakEventFormatted = fmts
-
-        } else {
-            let speeds      = Array(original.routeSpeeds.dropFirst(N))
-            let dur         = original.durationSeconds * (1 - frac)
-            let dist        = speeds.reduce(0.0, +) * dt
-            let stoppedDur  = Double(speeds.filter { $0 < 0.5 }.count) * dt
-
-            startDate           = original.startDate.addingTimeInterval(original.durationSeconds * frac)
-            durationSeconds     = dur
-            stoppingTimeSeconds = min(stoppedDur, dur)
-            stopCount           = max(0, original.stopCount - Int((Double(original.stopCount) * frac).rounded()))
-            totalDistanceM      = dist
-            maxSpeedMps         = speeds.max() ?? 0
-            avgSpeedMps         = dur > 0 ? dist / dur : 0
-            avgMovingSpeedMps   = dist / max(1, dur - stoppedDur)
-
-            routeLatitudes      = Array(original.routeLatitudes.dropFirst(N))
-            routeLongitudes     = Array(original.routeLongitudes.dropFirst(N))
-            routeSpeeds         = speeds
-            routeAltitudes      = Array(original.routeAltitudes.dropFirst(N))
-            startPlaceName      = nil
-            endPlaceName        = original.endPlaceName
-
-            let ggN      = Int(frac * Double(original.ggScatterLat.count))
-            ggScatterLat = Array(original.ggScatterLat.dropFirst(ggN))
-            ggScatterFwd = Array(original.ggScatterFwd.dropFirst(ggN))
-
-            rawFwd  = Array(original.rawFwd.dropFirst(rawN))
-            rawLat  = Array(original.rawLat.dropFirst(rawN))
-            rawVert = Array(original.rawVert.dropFirst(rawN))
-
-            var types: [Int] = []; var eLats: [Double] = []
-            var eLons: [Double] = []; var fmts: [String] = []
-            let evN = min(original.peakEventTypes.count,
-                          min(original.peakEventLats.count,
-                              min(original.peakEventLons.count, original.peakEventFormatted.count)))
-            for i in 0..<evN
-            where DriveSession.nearestRouteIdx(lat: original.peakEventLats[i],
-                                               lon: original.peakEventLons[i],
-                                               lats: original.routeLatitudes,
-                                               lons: original.routeLongitudes) >= N {
-                types.append(original.peakEventTypes[i])
-                eLats.append(original.peakEventLats[i])
-                eLons.append(original.peakEventLons[i])
-                fmts.append(original.peakEventFormatted[i])
-            }
-            peakEventTypes = types; peakEventLats = eLats
-            peakEventLons  = eLons; peakEventFormatted = fmts
+        route = RouteSamples(lats: part(whole.lats, N), lons: part(whole.lons, N),
+                             speeds: speeds, alts: part(whole.alts, N))
+        sensors = SensorSamples(fwd: part(raw.fwd, rawN), lat: part(raw.lat, rawN), vert: part(raw.vert, rawN),
+                                ggLat: part(raw.ggLat, ggN), ggFwd: part(raw.ggFwd, ggN))
+        var kept = EventSamples()
+        for i in 0..<marks.count
+        where (DriveSession.nearestRouteIdx(lat: marks.lats[i], lon: marks.lons[i],
+                                            lats: whole.lats, lons: whole.lons) < N) == isFirst {
+            kept.append(type: marks.types[i], lat: marks.lats[i], lon: marks.lons[i], text: marks.text[i])
         }
+        events = kept
 
         // Acceleration / jerk stats zeroed — recompute() derives them from raw samples
         peakForward = 0; peakBraking = 0; avgLongitudinalAbs = 0; rmsForward = 0
@@ -437,12 +376,12 @@ final class DriveSession {
         peakNetAccel = 0; avgNetAccel = 0; rmsNet = 0; peakNetJerk = 0; avgNetJerk = 0
         surfaceEventCount = 0; smoothnessScore = 0
         lapSplitSeconds = []
-        thumbnailPolyline = DriveSession.encodePolyline(lats: routeLatitudes, lons: routeLongitudes)
+        refreshThumbnail()
         arraysMigrated = true
         arraysExternalized = true
     }
 
-    private static func nearestRouteIdx(lat: Double, lon: Double,
+    nonisolated private static func nearestRouteIdx(lat: Double, lon: Double,
                                         lats: [Double], lons: [Double]) -> Int {
         guard lats.count == lons.count, !lats.isEmpty else { return 0 }
         var best = 0; var bestDist = Double.infinity
@@ -473,11 +412,13 @@ final class DriveSession {
         maxSpeedMps         = avgSpeed
         avgSpeedMps         = avgSpeed
         avgMovingSpeedMps   = avgSpeed
-        routeLatitudes      = routeCoordinates.map { $0.latitude }
-        routeLongitudes     = routeCoordinates.map { $0.longitude }
-        routeSpeeds         = Array(repeating: avgSpeed, count: routeCoordinates.count)
-        routeAltitudes      = Array(repeating: 0.0, count: routeCoordinates.count)
-        thumbnailPolyline   = DriveSession.encodePolyline(lats: routeLatitudes, lons: routeLongitudes)
+        route               = RouteSamples(lats: routeCoordinates.map { $0.latitude },
+                                           lons: routeCoordinates.map { $0.longitude },
+                                           speeds: Array(repeating: avgSpeed, count: routeCoordinates.count),
+                                           alts: Array(repeating: 0.0, count: routeCoordinates.count))
+        sensors             = SensorSamples()
+        events              = EventSamples()
+        refreshThumbnail()
         driveModeRaw        = DriveMode.autoGenerated.rawValue
         smoothnessScore     = 0
         // All acceleration / jerk / event fields remain at default (0 / [])
@@ -501,7 +442,7 @@ final class DriveSession {
     // MARK: - Compact polyline helpers
 
     /// Packs up to `maxPoints` decimated lat/lon pairs as Float32 into a small Data blob.
-    static func encodePolyline(lats: [Double], lons: [Double], maxPoints: Int = 50) -> Data {
+    nonisolated static func encodePolyline(lats: [Double], lons: [Double], maxPoints: Int = 50) -> Data {
         guard lats.count == lons.count, !lats.isEmpty else { return Data() }
         let step = max(1, lats.count / maxPoints)
         var data = Data(capacity: min(maxPoints, lats.count) * MemoryLayout<Float32>.size * 2)
@@ -516,65 +457,98 @@ final class DriveSession {
         return data
     }
 
-    /// Decodes `thumbnailPolyline` back to coordinates. Returns empty array when not set.
-    func decodedThumbnailCoordinates() -> [CLLocationCoordinate2D] {
-        guard let data = thumbnailPolyline else { return [] }
+    /// Decodes a `thumbnailPolyline` blob. Returns an empty array when not set or malformed.
+    nonisolated static func decodePolyline(_ data: Data?) -> [CLLocationCoordinate2D] {
         let pairSize = MemoryLayout<Float32>.size * 2
-        guard data.count >= pairSize, data.count % pairSize == 0 else { return [] }
-        var coords: [CLLocationCoordinate2D] = []
-        coords.reserveCapacity(data.count / pairSize)
-        data.withUnsafeBytes { ptr in
-            let floats = ptr.bindMemory(to: Float32.self)
-            var i = 0
-            while i + 1 < floats.count {
-                coords.append(CLLocationCoordinate2D(
-                    latitude: Double(floats[i]),
-                    longitude: Double(floats[i + 1])))
-                i += 2
+        guard let data, data.count >= pairSize, data.count % pairSize == 0 else { return [] }
+        return data.withUnsafeBytes { ptr in
+            (0..<(data.count / pairSize)).map { i in
+                CLLocationCoordinate2D(
+                    latitude: Double(ptr.loadUnaligned(fromByteOffset: i * pairSize, as: Float32.self)),
+                    longitude: Double(ptr.loadUnaligned(fromByteOffset: i * pairSize + 4, as: Float32.self)))
             }
         }
-        return coords
+    }
+
+    func refreshThumbnail() {
+        let r = route
+        writableRecording().outline = DriveSession.encodePolyline(lats: r.lats, lons: r.lons)
+    }
+
+    // MARK: - Recording access
+
+    /// The packed recording, if this drive has one. Every device picks the same copy.
+    var recording: DriveRecording? {
+        recordings?.max { ($0.revision, $1.key) < ($1.revision, $0.key) }
+    }
+
+    private func writableRecording() -> DriveRecording {
+        if let recording { return recording }
+        let new = DriveRecording()
+        recordings = [new]
+        return new
+    }
+
+    /// GPS samples: the packed copy when present, otherwise the original arrays.
+    /// Each read decodes the whole route, so take it once into a local.
+    var route: RouteSamples {
+        get {
+            TrackCodec.route(recording?.packedRoute)
+                ?? RouteSamples(lats: routeLatitudes, lons: routeLongitudes, speeds: routeSpeeds, alts: routeAltitudes)
+        }
+        set { writableRecording().store(newValue) }
+    }
+
+    var sensors: SensorSamples {
+        get {
+            TrackCodec.sensors(recording?.packedSensors)
+                ?? SensorSamples(fwd: rawFwd, lat: rawLat, vert: rawVert, ggLat: ggScatterLat, ggFwd: ggScatterFwd)
+        }
+        set { writableRecording().packedSensors = TrackCodec.encode(newValue) }
+    }
+
+    var events: EventSamples {
+        get {
+            TrackCodec.events(recording?.packedEvents)
+                ?? EventSamples(types: peakEventTypes, lats: peakEventLats, lons: peakEventLons, text: peakEventFormatted)
+        }
+        set { writableRecording().packedEvents = TrackCodec.encode(newValue) }
+    }
+
+    /// Laps, with the count mirrored where lists can read it.
+    func setLapSplits(_ laps: [Double]) {
+        lapSplitSeconds = laps
+        writableRecording().lapSplitCount = laps.count
+    }
+
+    var routePointCount: Int { recording?.routePointCount ?? 0 }
+    var startCoordinate: CLLocationCoordinate2D? { route.start }
+    var endCoordinate: CLLocationCoordinate2D? { route.end }
+
+    /// Adds the packed copy for a drive recorded by an earlier version, then applies the latest
+    /// surface-event pass to it. The original arrays keep their values. (Linking the new row makes
+    /// SwiftData write this one again too, which is most of the one-time cost.)
+    func upgradeRecording(surfaceThreshold: Double) {
+        if recording?.packedRoute == nil {
+            let (route, sensors, events) = (route, sensors, events)
+            let new = writableRecording()
+            new.store(route)
+            new.packedSensors = TrackCodec.encode(sensors)
+            new.packedEvents = TrackCodec.encode(events)
+            new.outline = thumbnailPolyline ?? DriveSession.encodePolyline(lats: route.lats, lons: route.lons)
+            new.lapSplitCount = lapSplitSeconds.count
+            new.surfaceEventsVersion = surfaceEventsVersion
+        }
+        guard let recording, recording.surfaceEventsVersion < Self.currentSurfaceEventsVersion else { return }
+        recomputeSurfaceEvents(threshold: surfaceThreshold)
+        recording.surfaceEventsVersion = Self.currentSurfaceEventsVersion
     }
 
     var movingTimeSeconds: Double { max(0, durationSeconds - stoppingTimeSeconds) }
 
-    var statsSnapshot: SessionSnapshot {
-        SessionSnapshot(
-            totalDistanceM: totalDistanceM,
-            durationSeconds: durationSeconds,
-            movingTimeSeconds: movingTimeSeconds,
-            stoppingTimeSeconds: stoppingTimeSeconds,
-            stopCount: stopCount,
-            smoothnessScore: smoothnessScore,
-            startDate: startDate,
-            avgSpeedMps: avgSpeedMps,
-            avgMovingSpeedMps: avgMovingSpeedMps,
-            maxSpeedMps: maxSpeedMps,
-            hardAccelCount: hardAccelCount,
-            hardBrakingCount: hardBrakingCount,
-            hardCorneringCount: hardCorneringCount,
-            surfaceEventCount: surfaceEventCount,
-            peakNetAccel: peakNetAccel,
-            peakForward: peakForward,
-            peakBraking: peakBraking,
-            peakRight: peakRight,
-            peakLeft: peakLeft,
-            rmsNet: rmsNet,
-            estimatedSizeBytes: estimatedSizeBytes,
-            driveModeRaw: driveModeRaw,
-            peakNetJerk: peakNetJerk,
-            lapSplitCount: lapSplitSeconds.count
-        )
-    }
-
     var driveMode: DriveMode {
         get { DriveMode(rawValue: driveModeRaw) ?? .normal }
         set { driveModeRaw = newValue.rawValue }
-    }
-
-    var ggPointsStored: [GGPoint] {
-        guard ggScatterLat.count == ggScatterFwd.count else { return [] }
-        return zip(ggScatterLat, ggScatterFwd).map { GGPoint(lat: $0, fwd: $1) }
     }
 
     /// "Suburb → Suburb" label for the route; falls back to nil so callers can use the date.
@@ -589,144 +563,68 @@ final class DriveSession {
     /// Approximate storage size, derived from drive duration so it never touches the
     /// external-storage arrays (loading those for every session caused OOM in History).
     /// Route ~1 Hz × 4 arrays × 8 B; raw/gg ~10 Hz × 5 arrays × avg 6 B.
-    var estimatedSizeBytes: Int {
-        let dur = Int(max(0, durationSeconds))
-        return dur * 312 + 380   // 312 B/s ≈ route(32) + gg(160) + raw(120)
+    var estimatedSizeBytes: Int { Self.estimatedSizeBytes(duration: durationSeconds) }
+
+    nonisolated static func estimatedSizeBytes(duration: Double) -> Int {
+        Int(max(0, duration)) * 312 + 380   // 312 B/s ≈ route(32) + gg(160) + raw(120)
     }
 
-    func recompute(hardThreshold: Double, surfaceThreshold: Double,
-                   autoSmooth: Bool, smoothWindowSeconds: Double, suppressVertical: Bool) {
-        guard rawFwd.count == rawLat.count, rawFwd.count == rawVert.count, !rawFwd.isEmpty else { return }
+    /// Re-derives acceleration stats and the smoothness score from the raw samples.
+    /// Does nothing for drives stored without raw samples.
+    func recompute(_ settings: AnalysisSettings) {
+        guard let a = AccelerationSummary(sensors, settings) else { return }
+        apply(a)
+    }
 
-        let sampleRate = 10
-        let smoothN = autoSmooth ? max(1, Int(smoothWindowSeconds * Double(sampleRate))) : 1
-        var buf: [SIMD3<Double>] = []
-
-        var haC = 0, hbC = 0, hcC = 0, seC = 0
-        var inHA = false, inHB = false, inHC = false, inSE = false
-        var ssqFwd = 0.0, ssqLat = 0.0, ssqVert = 0.0, ssqNet = 0.0
-        var sumFwd = 0.0, sumLat = 0.0, sumVert = 0.0, sumNet = 0.0
-        var pkFwd = 0.0, pkBrk = 0.0, pkRt = 0.0, pkLft = 0.0
-        var pkUp = 0.0, pkDwn = 0.0, pkNet = 0.0
-        var pkJFwd = 0.0, pkJBrk = 0.0, pkJRt = 0.0, pkJLft = 0.0, pkJNet = 0.0
-        var prev: SIMD3<Double>? = nil
-        let dt = 1.0 / Double(sampleRate)
-
-        for i in 0..<rawFwd.count {
-            let raw = SIMD3<Double>(Double(rawFwd[i]), Double(rawLat[i]), Double(rawVert[i]))
-            buf.append(raw)
-            if buf.count > smoothN { buf.removeFirst() }
-            let sv = buf.reduce(.zero, +) / Double(buf.count)
-            let f = sv.x, l = sv.y, v = suppressVertical ? 0.0 : sv.z
-            let rawVz = raw.z
-            let net = (f*f + l*l + v*v).squareRoot()
-
-            ssqFwd += f*f; ssqLat += l*l; ssqVert += v*v; ssqNet += net*net
-            sumFwd += abs(f); sumLat += abs(l); sumVert += abs(v); sumNet += net
-            pkFwd = max(pkFwd, f); pkBrk = min(pkBrk, f)
-            pkRt = max(pkRt, l); pkLft = min(pkLft, l)
-            pkUp = max(pkUp, sv.z); pkDwn = min(pkDwn, sv.z)
-            pkNet = max(pkNet, net)
-
-            let nowHA = f > hardThreshold; if nowHA && !inHA { haC += 1 }; inHA = nowHA
-            let nowHB = f < -hardThreshold; if nowHB && !inHB { hbC += 1 }; inHB = nowHB
-            let nowHC = abs(l) > hardThreshold; if nowHC && !inHC { hcC += 1 }; inHC = nowHC
-            let nowSE = abs(rawVz) > surfaceThreshold; if nowSE && !inSE { seC += 1 }; inSE = nowSE
-
-            if let p = prev {
-                let jF = (sv.x - p.x)/dt, jL = (sv.y - p.y)/dt, jV = (sv.z - p.z)/dt
-                pkJFwd = max(pkJFwd, jF); pkJBrk = min(pkJBrk, jF)
-                pkJRt = max(pkJRt, jL); pkJLft = min(pkJLft, jL)
-                pkJNet = max(pkJNet, (jF*jF + jL*jL + jV*jV).squareRoot())
-            }
-            prev = sv
-        }
-
-        let n = Double(rawFwd.count)
-        hardAccelCount = haC; hardBrakingCount = hbC; hardCorneringCount = hcC; surfaceEventCount = seC
-        peakForward = pkFwd; peakBraking = pkBrk; peakRight = pkRt; peakLeft = pkLft
-        peakUp = pkUp; peakDown = pkDwn; peakNetAccel = pkNet
-        rmsForward = (ssqFwd/n).squareRoot(); rmsLateral = (ssqLat/n).squareRoot()
-        rmsVertical = (ssqVert/n).squareRoot(); rmsNet = (ssqNet/n).squareRoot()
-        avgLongitudinalAbs = sumFwd/n; avgLateralAbs = sumLat/n
-        avgVerticalAbs = sumVert/n; avgNetAccel = sumNet/n
-        peakJerkForward = pkJFwd; peakJerkBraking = pkJBrk
-        peakJerkRight = pkJRt; peakJerkLeft = pkJLft; peakNetJerk = pkJNet
+    func apply(_ a: AccelerationSummary) {
+        hardAccelCount = a.hardAccel; hardBrakingCount = a.hardBraking
+        hardCorneringCount = a.hardCornering; surfaceEventCount = a.surface
+        peakForward = a.peakForward; peakBraking = a.peakBraking; peakRight = a.peakRight; peakLeft = a.peakLeft
+        peakUp = a.peakUp; peakDown = a.peakDown; peakNetAccel = a.peakNet
+        rmsForward = a.rmsForward; rmsLateral = a.rmsLateral; rmsVertical = a.rmsVertical; rmsNet = a.rmsNet
+        avgLongitudinalAbs = a.avgForward; avgLateralAbs = a.avgLateral
+        avgVerticalAbs = a.avgVertical; avgNetAccel = a.avgNet
+        peakJerkForward = a.jerkForward; peakJerkBraking = a.jerkBraking
+        peakJerkRight = a.jerkRight; peakJerkLeft = a.jerkLeft; peakNetJerk = a.jerkNet
 
         let movingMin = max(1.0, movingTimeSeconds / 60)
-        let hard = Double(hardAccelCount + hardBrakingCount + hardCorneringCount)
+        let hard = Double(a.hardAccel + a.hardBraking + a.hardCornering)
         smoothnessScore = max(0, min(100, 100
             - 20 * (hard / movingMin)
-            - 30 * min(max(rmsNet, 0), 1)
-            - 8  * min(max(peakNetJerk / 10, 0), 1)))
+            - 30 * min(max(a.rmsNet, 0), 1)
+            - 8  * min(max(a.jerkNet / 10, 0), 1)))
     }
 
-    var routePoints: [RoutePoint] {
-        let hasAlt = routeAltitudes.count == routeLatitudes.count
-        let alts = hasAlt ? routeAltitudes : Array(repeating: 0.0, count: routeLatitudes.count)
-        return zip(zip(routeLatitudes, routeLongitudes), zip(routeSpeeds, alts)).map { coords, sa in
-            RoutePoint(
-                coordinate: CLLocationCoordinate2D(latitude: coords.0, longitude: coords.1),
-                speedMps: sa.0,
-                altitudeM: sa.1
-            )
-        }
-    }
-
-    var speedsKph: [Double] { routeSpeeds.map { $0 * 3.6 } }
-
-    var altitudesM: [Double] { routeAltitudes }
-
-    /// Rebuilds surface-event annotations from the stored raw vertical samples,
-    /// replacing any previously stored surface entries. Requires rawVert to be populated
-    /// and at least 2 route points. Uses the same rising-edge detection as recompute().
+    /// Rebuilds surface-event annotations from the stored raw vertical samples.
     func recomputeSurfaceEvents(threshold: Double) {
-        guard !rawVert.isEmpty, routeLatitudes.count >= 2 else { return }
+        let old = events
+        let new = old.replacingSurfaceEvents(vertical: sensors.vert, route: route, threshold: threshold)
+        if new != old { events = new }
+    }
+}
 
-        // Strip existing surface entries (rawValue 5) from the parallel arrays
-        var types: [Int] = []; var lats: [Double] = []; var lons: [Double] = []; var fmts: [String] = []
-        let n = min(peakEventTypes.count, min(peakEventLats.count, min(peakEventLons.count, peakEventFormatted.count)))
-        for i in 0..<n where peakEventTypes[i] != 5 {
-            types.append(peakEventTypes[i])
-            lats.append(peakEventLats[i])
-            lons.append(peakEventLons[i])
-            fmts.append(peakEventFormatted[i])
-        }
-
-        // Detect rising edges in raw vertical and map sample index → nearest route coordinate
-        let rawCount = rawVert.count
-        let routeCount = routeLatitudes.count
-        var inSE = false
-        for i in 0..<rawCount {
-            let vz = Double(rawVert[i])
-            let nowSE = abs(vz) > threshold
-            if nowSE && !inSE {
-                let frac = Double(i) / Double(max(1, rawCount - 1))
-                let routeIdx = min(routeCount - 1, max(0, Int(frac * Double(routeCount - 1))))
-                types.append(5)
-                lats.append(routeLatitudes[routeIdx])
-                lons.append(routeLongitudes[routeIdx])
-                fmts.append(String(format: "%.2f g", abs(vz)))
-            }
-            inSE = nowSE
-        }
-
-        peakEventTypes     = types
-        peakEventLats      = lats
-        peakEventLons      = lons
-        peakEventFormatted = fmts
+extension RouteSamples {
+    init(track: [RoutePoint]) {
+        self.init(lats: track.map(\.coordinate.latitude), lons: track.map(\.coordinate.longitude),
+                  speeds: track.map(\.speedMps), alts: track.map(\.altitudeM))
     }
 
-    var peakEventsRestored: [PeakEvent] {
-        zip(zip(peakEventTypes, zip(peakEventLats, peakEventLons)), peakEventFormatted)
-            .compactMap { typeCoord, formatted in
-                let (typeInt, (lat, lon)) = typeCoord
-                guard let type = PeakEventType(rawValue: typeInt) else { return nil }
-                return PeakEvent(
-                    type: type,
-                    coordinate: CLLocationCoordinate2D(latitude: lat, longitude: lon),
-                    formatted: formatted
-                )
+    /// One point per index present in the position and speed arrays; a missing or short altitude
+    /// array reads as sea level.
+    var points: [RoutePoint] {
+        let hasAlt = alts.count == lats.count
+        return (0..<min(lats.count, min(lons.count, speeds.count))).map {
+            RoutePoint(coordinate: coordinate(at: $0), speedMps: speeds[$0], altitudeM: hasAlt ? alts[$0] : 0)
+        }
+    }
+}
+
+extension EventSamples {
+    var peakEvents: [PeakEvent] {
+        (0..<count).compactMap { i in
+            PeakEventType(rawValue: types[i]).map {
+                PeakEvent(type: $0, coordinate: CLLocationCoordinate2D(latitude: lats[i], longitude: lons[i]), formatted: text[i])
             }
+        }
     }
 }

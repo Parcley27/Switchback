@@ -24,71 +24,49 @@ final class Trip {
 
     var sessionList: [DriveSession] { sessions ?? [] }
 
-    var orderedSessions: [DriveSession] {
-        sessionList.sorted { $0.startDate < $1.startDate }
-    }
+}
 
-    var totalDistanceM: Double {
-        sessionList.reduce(0) { $0 + $1.totalDistanceM }
-    }
+/// Totals for one trip, computed in a single pass over its drives (oldest first).
+nonisolated struct TripSummary {
+    struct Gap { let first: DriveSummary; let second: DriveSummary; let seconds: Double; let meters: Double }
 
-    // Wall-clock span from first session start to last session end
-    var totalSpanSeconds: Double {
-        let ordered = orderedSessions
-        guard let first = ordered.first, let last = ordered.last else { return 0 }
-        return max(0, last.startDate.addingTimeInterval(last.durationSeconds).timeIntervalSince(first.startDate))
-    }
+    let drives: [DriveSummary]
+    private(set) var totalDistanceM = 0.0
+    /// Sum of recorded driving time across all drives.
+    private(set) var totalDrivingSeconds = 0.0
+    private(set) var totalStops = 0
+    /// Drives that receive a score (excludes auto-generated connectors).
+    private(set) var scoredCount = 0
+    private(set) var avgSmoothnessScore = 0.0
 
-    // Sum of actual recorded driving time across all sessions
-    var totalDrivingSeconds: Double {
-        sessionList.reduce(0) { $0 + $1.durationSeconds }
-    }
-
-    var totalStops: Int {
-        sessionList.reduce(0) { $0 + $1.stopCount }
-    }
-
-    var startDate: Date? { orderedSessions.first?.startDate }
-
-    var endDate: Date? {
-        guard let last = orderedSessions.last else { return nil }
-        return last.startDate.addingTimeInterval(last.durationSeconds)
-    }
-
-    var driveCount: Int { sessionList.count }
-
-    // Real drives (excludes auto-generated connectors) for stats purposes
-    var scoredSessions: [DriveSession] {
-        sessionList.filter { $0.driveMode.receivesScore }
-    }
-
-    var avgSmoothnessScore: Double {
-        let scored = scoredSessions
-        guard !scored.isEmpty else { return 0 }
-        return scored.reduce(0) { $0 + $1.smoothnessScore } / Double(scored.count)
-    }
-
-    /// Returns gaps between each consecutive pair of ordered sessions.
-    func sessionGaps() -> [(first: DriveSession, second: DriveSession, gapSeconds: Double, gapMeters: Double)] {
-        let ordered = orderedSessions
-        guard ordered.count >= 2 else { return [] }
-        var result: [(DriveSession, DriveSession, Double, Double)] = []
-        for i in 0..<(ordered.count - 1) {
-            let a = ordered[i]
-            let b = ordered[i + 1]
-            let endOfA = a.startDate.addingTimeInterval(a.durationSeconds)
-            let gapSecs = max(0, b.startDate.timeIntervalSince(endOfA))
-            let gapM: Double
-            if let aLat = a.routeLatitudes.last, let aLon = a.routeLongitudes.last,
-               let bLat = b.routeLatitudes.first, let bLon = b.routeLongitudes.first {
-                let locA = CLLocation(latitude: aLat, longitude: aLon)
-                let locB = CLLocation(latitude: bLat, longitude: bLon)
-                gapM = locA.distance(from: locB)
-            } else {
-                gapM = 0
-            }
-            result.append((a, b, gapSecs, gapM))
+    init(_ drives: [DriveSummary]) {
+        self.drives = drives
+        var score = 0.0
+        for d in drives {
+            totalDistanceM += d.totalDistanceM
+            totalDrivingSeconds += d.durationSeconds
+            totalStops += d.stopCount
+            if d.driveModeRaw != 3 { scoredCount += 1; score += d.smoothnessScore }  // 3 = auto-generated
         }
-        return result
+        if scoredCount > 0 { avgSmoothnessScore = score / Double(scoredCount) }
+    }
+
+    var startDate: Date? { drives.first?.startDate }
+    var endDate: Date? { drives.last?.endDate }
+    /// Wall-clock span from first drive start to last drive end.
+    var totalSpanSeconds: Double {
+        guard let startDate, let endDate else { return 0 }
+        return max(0, endDate.timeIntervalSince(startDate))
+    }
+
+    /// Gaps between each consecutive pair of drives.
+    func gaps() -> [Gap] {
+        zip(drives, drives.dropFirst()).map { a, b in
+            let hasRoutes = a.routePointCount > 0 && b.routePointCount > 0
+            let from = CLLocation(latitude: a.endLatitude, longitude: a.endLongitude)
+            let to = CLLocation(latitude: b.startLatitude, longitude: b.startLongitude)
+            return Gap(first: a, second: b, seconds: max(0, b.startDate.timeIntervalSince(a.endDate)),
+                       meters: hasRoutes ? from.distance(from: to) : 0)
+        }
     }
 }
