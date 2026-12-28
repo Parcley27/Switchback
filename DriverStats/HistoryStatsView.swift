@@ -5,19 +5,20 @@
 //  Created by Pierce Oxley on 7/6/26.
 //
 
+import SwiftData
 import SwiftUI
 
 struct HistoryStatsView: View {
-    let sessions: [DriveSession]
+    @Environment(\.modelContext) private var modelContext
 
     private let G = 9.80665
 
     @State private var cachedStats: CachedStats? = nil
-
-    private var statsKey: String { StatsCache.key(for: sessions) }
+    @State private var totalCount: Int = 0
+    @State private var currentKey: String = ""
 
     var body: some View {
-        let n = sessions.count
+        let n = totalCount
         List {
             if let stats = cachedStats {
                 let totalHardEvents = stats.totalHardAccel + stats.totalHardBraking + stats.totalHardCornering
@@ -95,23 +96,32 @@ struct HistoryStatsView: View {
         .listStyle(.insetGrouped)
         .navigationTitle("Full Statistics")
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: statsKey) {
-            let key = statsKey
-            if let fast = StatsCache.shared.memoryLoad(key: key) {
-                cachedStats = fast
+        .task {
+            await loadStats()
+        }
+    }
+
+    private func loadStats() async {
+        do {
+            let (snapshots, key) = try await AllSessionsStatsActor(
+                modelContainer: modelContext.container
+            ).buildSnapshots()
+
+            currentKey = key
+            totalCount = snapshots.count
+
+            if let cached = StatsCache.shared.load(key: key) {
+                cachedStats = cached
                 return
             }
-            if let onDisk = StatsCache.shared.load(key: key) {
-                cachedStats = onDisk
-                return
-            }
-            // Full miss — snapshot on main actor, build off main thread
-            let snapshots = sessions.map { $0.statsSnapshot }
+
             let built = await Task.detached(priority: .userInitiated) {
                 CachedStats.build(from: snapshots)
             }.value
             StatsCache.shared.save(built, key: key)
             cachedStats = built
+        } catch {
+            print("[HistoryStats] error loading sessions: \(error)")
         }
     }
 
