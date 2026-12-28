@@ -9,11 +9,9 @@ import CoreLocation
 import CoreMotion
 import Foundation
 
-// Motion updates arrive at 50 Hz and are written to this model on the main actor. @Observable's
-// per-property tracking means only views that actually read a given property (SensorsView,
-// TrackingView) re-render on that write — unlike the previous ObservableObject/@Published form,
-// where every write broadcast through objectWillChange and re-rendered every observer, including
-// ContentView's root TabView which never reads motion state at all.
+// Motion updates arrive at 50 Hz on the main actor. Views redraw whenever an observed property they
+// read is written, so observed properties are only written at display rate (10 Hz) or on an actual
+// change. Everything else is @ObservationIgnored, which also skips the per-access tracking cost.
 @MainActor
 @Observable
 final class MotionManager {
@@ -33,15 +31,15 @@ final class MotionManager {
         let timestamp: Date
     }
 
-    private let motion = CMMotionManager()
-    private let updateQueue = OperationQueue()
+    @ObservationIgnored private let motion = CMMotionManager()
+    @ObservationIgnored private let updateQueue = OperationQueue()
 
     private(set) var isAvailable: Bool = false
-    private(set) var currentAcceleration: AccelerationComponents?
-    /// Slow-refresh copy of currentAcceleration for display (~2 Hz)
+    /// Smoothed acceleration for display (10 Hz)
     private(set) var displayAcceleration: AccelerationComponents?
+    /// Updated at 10 Hz, or at once when the kind of heading changes.
     private(set) var headingStatus: HeadingStatus = .noFix
-    private(set) var currentGravity: CMAcceleration?
+    private(set) var hasValidHeading: Bool = false
     private(set) var isStable: Bool = false
     private(set) var recentSamples: [AccelerationSample] = []
     private(set) var sessionStats: SessionStats?
@@ -71,17 +69,17 @@ final class MotionManager {
     }
 
     /// Peak events recorded during the session, available after endSession()
-    private(set) var peakEvents: [PeakEvent] = []
+    @ObservationIgnored private(set) var peakEvents: [PeakEvent] = []
 
     /// All g-g scatter points for the current session (~2 Hz, no rolling limit — full drive captured)
-    private(set) var ggSamples: [GGPoint] = []
-    private var ggDownsampleTick = 0
+    @ObservationIgnored private(set) var ggSamples: [GGPoint] = []
+    @ObservationIgnored private var ggDownsampleTick = 0
 
     /// Raw pre-smoothing 10 Hz samples for post-hoc recomputation
-    private(set) var rawSessionFwd: [Float] = []
-    private(set) var rawSessionLat: [Float] = []
-    private(set) var rawSessionVert: [Float] = []
-    private var shouldStoreRaw = true
+    @ObservationIgnored private(set) var rawSessionFwd: [Float] = []
+    @ObservationIgnored private(set) var rawSessionLat: [Float] = []
+    @ObservationIgnored private(set) var rawSessionVert: [Float] = []
+    @ObservationIgnored private var shouldStoreRaw = true
 
     // Heading orientation: sparse GPS anchors recorded during the session are used post-hoc
     // at endSession() to detect and correct any portion driven with a reversed heading.
@@ -92,40 +90,41 @@ final class MotionManager {
         let speedMps: Double
         let accuracyM: Double
     }
-    private var headingAnchors: [HeadingAnchor] = []
+    @ObservationIgnored private var headingAnchors: [HeadingAnchor] = []
 
-    private var pendingGPS: (course: Double, speedMps: Double, accuracyM: Double)?
-    private var lastFix: GPSFix?
-    private var currentCoordinate: CLLocationCoordinate2D?
+    @ObservationIgnored private var pendingGPS: (course: Double, speedMps: Double, accuracyM: Double)?
+    @ObservationIgnored private var lastFix: GPSFix?
+    @ObservationIgnored private var currentCoordinate: CLLocationCoordinate2D?
 
     // Stability tracking
-    private var recentMagnitudes: [Double] = []
+    @ObservationIgnored private var recentMagnitudes: [Double] = []
     private let stabilityWindow = 25
     private let stabilityThreshold = 0.04
 
     // Smoothing: 5-sample moving average reduces sensor noise before jerk/stats
-    private var accelSmoothing: [SIMD3<Double>] = []
+    @ObservationIgnored private var accelSmoothing: [SIMD3<Double>] = []
     private let smoothingN = 5
 
     // Peak coordinate tracking keyed by event type
-    private var peakTracker: [PeakEventType: (coord: CLLocationCoordinate2D, value: Double)] = [:]
+    @ObservationIgnored private var peakTracker: [PeakEventType: (coord: CLLocationCoordinate2D, value: Double)] = [:]
 
     // All surface event coordinates + peak g-value at time of detection (recorded at 10 Hz)
-    private var surfaceEventCoords: [(CLLocationCoordinate2D, Double)] = []
-    private var inSurfaceEventLive = false
+    @ObservationIgnored private var surfaceEventCoords: [(CLLocationCoordinate2D, Double)] = []
+    @ObservationIgnored private var inSurfaceEventLive = false
 
     // Graph + stats buffer timing
-    private var motionTick = 0
+    @ObservationIgnored private var motionTick = 0
     private let graphDownsample = 5
-    private var displayTick = 0
+    @ObservationIgnored private var displayTick = 0
+    @ObservationIgnored private var wasDirect = false
     private let displayDownsample = 5
     private let graphBufferSize = 300
-    private var graphSampleID = 0
-    private var recordingStart: Date?
+    @ObservationIgnored private var graphSampleID = 0
+    @ObservationIgnored private var recordingStart: Date?
 
-    private var liveStats = SessionStats()
-    private var prevEffective: SIMD3<Double>?
-    private var prevTimestamp: Date?
+    @ObservationIgnored private var liveStats = SessionStats()
+    @ObservationIgnored private var prevEffective: SIMD3<Double>?
+    @ObservationIgnored private var prevTimestamp: Date?
 
     init() {
         isAvailable = motion.isDeviceMotionAvailable
@@ -197,11 +196,6 @@ final class MotionManager {
 
     // MARK: - GPS input
 
-    var hasValidHeading: Bool {
-        if case .noFix = headingStatus { return false }
-        return true
-    }
-
     func updateFromGPS(course: Double, speedMps: Double, accuracyM: Double,
                        coordinate: CLLocationCoordinate2D) {
         currentCoordinate = coordinate
@@ -243,7 +237,6 @@ final class MotionManager {
 
     private func processMotionData(_ data: CMDeviceMotion) {
         let R_now = data.attitude.rotationMatrix
-        currentGravity = data.gravity
 
         let ua = data.userAcceleration
         let mag = (ua.x*ua.x + ua.y*ua.y + ua.z*ua.z).squareRoot()
@@ -277,9 +270,9 @@ final class MotionManager {
         }
 
         guard let fix = lastFix else {
-            headingStatus = .noFix
-            currentAcceleration = nil
-            displayAcceleration = nil
+            if headingStatus != .noFix { headingStatus = .noFix }
+            if hasValidHeading { hasValidHeading = false }
+            if displayAcceleration != nil { displayAcceleration = nil }
             return
         }
 
@@ -292,12 +285,16 @@ final class MotionManager {
         let up = SIMD3<Double>(0, 0, 1)
         let right = vecNormalize(vecCross(up, forwardNEU))
 
+        displayTick += 1
+        let isDisplayTick = displayTick % displayDownsample == 0
         let fixAge = Date().timeIntervalSince(fix.timestamp)
-        if fixAge < 1.5 {
-            headingStatus = .gpsFix(course: fix.course, speedMps: fix.speedMps, accuracyM: fix.accuracyM)
-        } else {
-            let propagatedCourse = courseDegrees(from: forwardNEU)
-            headingStatus = .propagated(baseCourse: fix.course, currentCourse: propagatedCourse, ageSeconds: fixAge)
+        let isDirect = fixAge < 1.5
+        if isDisplayTick || isDirect != wasDirect || !hasValidHeading {
+            headingStatus = isDirect
+                ? .gpsFix(course: fix.course, speedMps: fix.speedMps, accuracyM: fix.accuracyM)
+                : .propagated(baseCourse: fix.course, currentCourse: courseDegrees(from: forwardNEU), ageSeconds: fixAge)
+            wasDirect = isDirect
+            if !hasValidHeading { hasValidHeading = true }
         }
 
         // Rolling average: 5 samples (0.1 s) base, or user-configured window when autoSmooth is on
@@ -315,8 +312,6 @@ final class MotionManager {
         let effectiveZ = suppressVerticalEvents ? 0.0 : sv.z
 
         let now = Date()
-        let components = AccelerationComponents(forward: sv.x, lateral: sv.y, vertical: sv.z, timestamp: now)
-        currentAcceleration = components
 
         if isSessionActive {
             let preForward = liveStats.peakForward
@@ -351,9 +346,8 @@ final class MotionManager {
         prevEffective = SIMD3<Double>(sv.x, sv.y, effectiveZ)
         prevTimestamp = now
 
-        displayTick += 1
-        if displayTick % displayDownsample == 0 {
-            displayAcceleration = components
+        if isDisplayTick {
+            displayAcceleration = AccelerationComponents(forward: sv.x, lateral: sv.y, vertical: sv.z, timestamp: now)
         }
 
         motionTick += 1

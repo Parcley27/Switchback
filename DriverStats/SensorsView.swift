@@ -8,7 +8,23 @@
 import Charts
 import SwiftUI
 
+/// Stops reading sensor values while another tab is showing, so hidden charts aren't redrawn.
 struct SensorsView: View {
+    let motion: MotionManager
+    let location: LocationManager
+    @State private var isVisible = false
+
+    var body: some View {
+        Group {
+            if isVisible { LiveSensorsList(motion: motion, location: location) } else { Color(.systemGroupedBackground) }
+        }
+        .navigationTitle("Live Sensors")
+        .onAppear { isVisible = true }
+        .onDisappear { isVisible = false }
+    }
+}
+
+private struct LiveSensorsList: View {
     let motion: MotionManager
     let location: LocationManager
     @AppStorage("ds.feltDirection") private var feltDirection = false
@@ -79,7 +95,6 @@ struct SensorsView: View {
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle("Live Sensors")
     }
 
     // Felt-direction-adjusted axis values, shared by the bubble and the bars.
