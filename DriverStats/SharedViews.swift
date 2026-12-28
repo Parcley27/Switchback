@@ -524,15 +524,20 @@ struct AccelStrip: View {
                 Spacer()
                 Text(String(format: "±%.1f g", yRange)).font(.system(.caption2, design: .monospaced)).foregroundStyle(.tertiary)
             }
-            Chart {
-                ForEach(samples) { sample in
-                    LineMark(x: .value("t", sample.elapsedSeconds), y: .value("g", sample[keyPath: value] * scale))
-                        .foregroundStyle(color).lineStyle(StrokeStyle(lineWidth: 1.5))
+            // One path per redraw. A Swift Charts version built 300 marks per strip, 10 times a second.
+            Canvas { context, size in
+                let x0 = xDomain.lowerBound, xSpan = max(xDomain.upperBound - x0, 0.001), yMax = yRange
+                func y(_ g: Double) -> CGFloat { size.height * CGFloat(0.5 - g / (2 * yMax)) }
+                var line = Path()
+                for (i, sample) in samples.enumerated() {
+                    let p = CGPoint(x: size.width * CGFloat((sample.elapsedSeconds - x0) / xSpan), y: y(sample[keyPath: value] * scale))
+                    if i == 0 { line.move(to: p) } else { line.addLine(to: p) }
                 }
-                RuleMark(y: .value("zero", 0)).foregroundStyle(Color(.separator)).lineStyle(StrokeStyle(dash: [3, 4]))
+                context.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: 1.5, lineJoin: .round))
+                var zero = Path()
+                zero.move(to: CGPoint(x: 0, y: y(0))); zero.addLine(to: CGPoint(x: size.width, y: y(0)))
+                context.stroke(zero, with: .color(Color(.separator)), style: StrokeStyle(dash: [3, 4]))
             }
-            .chartXScale(domain: xDomain).chartYScale(domain: -yRange...yRange)
-            .chartXAxis(.hidden).chartYAxis(.hidden)
             .frame(maxWidth: .infinity)
             .frame(height: 84)
             .clipped()
