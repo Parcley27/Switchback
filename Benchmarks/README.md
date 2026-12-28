@@ -20,7 +20,7 @@ ratios. **They are not iPhone 12 Pro timings.**
 | Recompute stats, 12 drives | 333.9 | 1.19 | 280x | 294.6 | 2.71 | 110x |
 | Map zoom, routes for 12 drives | 12.8 | 0.21 | 62x | 23.2 | 0.57 | 41x |
 | Scrubbing, main-thread work per movement | 11.5 | 0.37 | 31x | 15.9 | 1.34 | 12x |
-| One live sensor strip redraw | 2.75 | 1.45 | 1.9x | 10.3 | 5.43 | 1.9x |
+| One live sensor strip redraw | 2.90 | 2.73 | about the same | 10.3 | 5.43 | 1.9x |
 | Crash-safety snapshot of a 2 h drive | 317.3 | 1.65 | 190x | 510.6 | 2.59 | 200x |
 | Open a drive, first frame | 37.6 | 37.6 | none | 101.5 | 108.1 | none |
 | Split a drive | 0.09 | 0.13 | slower | 0.13 | 0.26 | slower |
@@ -29,6 +29,11 @@ ratios. **They are not iPhone 12 Pro timings.**
 "Map data" is loading and decoding every line; MapKit's own drawing is not included. "Light" drives have
 no recorded samples, because 10,000 full recordings would not fit on the test devices. The first
 frame of a drive is dominated by MapKit and the first chart, which did not change.
+
+**Rerun on the 18 Pro at `b7c32c7`** (after the bug fixes): every other row came out within normal variation.
+The live strip did not keep its earlier 1.9x (2.75 → 1.45 ms). Over three runs its median was 2.6–2.8 ms
+against 2.9 ms, with a better best case (1.7–2.0 against 2.6 ms) and a worse slowest redraw (18–20 against
+8–12 ms). The original's scrubbing varied between 6.4 and 11.9 ms, so that ratio is 18x to 38x.
 
 One-time costs on the 18 Pro, for 100 drives: 0.6 s schema migration at first launch, then 6.4 s of
 background upgrade. The packed copies add about 20% to the store (140 MB next to 685 MB of
@@ -117,7 +122,10 @@ build and set `SWIFT_ACTIVE_COMPILATION_CONDITIONS=NO_ICLOUD_SYNC`. CloudKit cra
 
 ## Intended differences from the baseline
 
-The equivalence check above was run before the later bug fixes. Results now differ from the baseline on purpose in these cases:
+The equivalence check above was run before the later bug fixes. Rerun at `b7c32c7`, every difference has one of
+these causes. With only the jerk change undone, 125 values still differ: 90 splits and 4 merges (drive
+mode), 30 recomputes (connecting drives are never scored), and the average score.
+
 
 - Recomputed net jerk leaves out vertical motion when bumps are suppressed, as live recording does, so some scores rise after a recompute.
 - All-time score, peak g, RMS, and jerk averages leave out auto-generated connecting drives.
