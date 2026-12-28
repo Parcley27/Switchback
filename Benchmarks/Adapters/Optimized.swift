@@ -11,7 +11,7 @@ let suite = CommandLine.arguments.first { $0.hasPrefix("suite=") }?.dropFirst(6)
 func wants(_ s: String) -> Bool { suite == "all" || suite == s }
 
 /// Correctness suites edit and erase their stores, so they never share one with the timings.
-let storeFolder = ["check", "library", "upgrade"].contains(suite) ? "bench-scratch" : "bench-timing"
+let storeFolder = ["check", "library", "upgrade", "test-drives"].contains(suite) ? "bench-scratch" : "bench-timing"
 @MainActor func storeURL(_ name: String) -> URL { URL.applicationSupportDirectory.appending(path: storeFolder).appending(path: name) }
 
 /// Copies the baseline store (database, WAL, and external blobs) unless a copy already exists.
@@ -51,6 +51,8 @@ let storeFolder = ["check", "library", "upgrade"].contains(suite) ? "bench-scrat
         }
         if suite == "check" { try await runChecks(scenarios); return }
         if suite == "library" { try await runLibraryChecks(); return }
+        if suite == "make-test-drives" { try makeTestDrives(scenarios); return }
+        if suite == "test-drives" { try makeTestDrives(Array(scenarios.prefix(40))); try await runTestDriveChecks(); return }
         if suite == "upgrade" {
             var t = Bench.now(); let c = try openStore("lib100.store", fresh: true); Bench.record("one-time: schema migration, 100 drives", [Double(Bench.now() - t) / 1e6])
             let index = try DriveIndex(storeURL: storeURL("lib100.store"))
@@ -175,6 +177,8 @@ let storeFolder = ["check", "library", "upgrade"].contains(suite) ? "bench-scrat
         return true
     }
     let container = try openStore("lib100.store", fresh: true), library = DriveLibrary(container: container), context = container.mainContext
+    library.showTestDrives = false  // this suite counts real drives
+    defer { UserDefaults.standard.removeObject(forKey: "ds.showTestDrives") }
     await library.reload()
     check("lists every drive before any upgrade", library.drives.count == 100 && library.isLoaded)
     check("old thumbnails show before the upgrade", library.drives.filter { $0.needsUpgrade && $0.thumbnailPolyline != nil }.count > 80)
@@ -217,4 +221,58 @@ let storeFolder = ["check", "library", "upgrade"].contains(suite) ? "bench-scrat
     await StoreMaintenance(container: container).deleteAllDrives()
     check("erase all empties list and store", await settle(10) { library.drives.isEmpty && library.stats?.driveCount == 0 })
     check("no recordings left behind", try ModelContext(container).fetchCount(FetchDescriptor<DriveRecording>()) == 0)
+}
+
+// MARK: - Test drives for the real app
+
+/// Writes TestDrives.store. Dates are shifted so the newest drive ended a few hours ago.
+@MainActor func makeTestDrives(_ scenarios: [Scenario]) throws {
+    for f in ["TestDrives.store", "TestDrives.store-wal", "TestDrives.store-shm", ".TestDrives_SUPPORT"] { try? FileManager.default.removeItem(at: URL.applicationSupportDirectory.appending(path: f)) }
+    let container = try TestDrives.open(), newest = scenarios.map { Double($0.durationSeconds - $0.startOffsetSeconds) }.max()!
+    let shift = Date().addingTimeInterval(-3 * 3600).timeIntervalSince(GeneratedDrive.reference.addingTimeInterval(newest))
+    for s in scenarios {
+        try autoreleasepool {
+            let c = ModelContext(container); c.autosaveEnabled = false
+            let g = GeneratedDrive(s), d = DriveSession()
+            let stopped = Double(g.speeds.count { $0 < 0.5 }), moving = max(1, g.duration - stopped)
+            d.startDate = g.start.addingTimeInterval(shift); d.durationSeconds = g.duration; d.stoppingTimeSeconds = min(stopped, g.duration)
+            d.totalDistanceM = g.speeds.reduce(0, +); d.maxSpeedMps = g.speeds.max() ?? 0
+            d.avgSpeedMps = d.totalDistanceM / max(1, g.duration); d.avgMovingSpeedMps = d.totalDistanceM / moving
+            d.stopCount = s.stops; d.driveModeRaw = s.driveMode; d.startPlaceName = s.startPlace; d.endPlaceName = s.endPlace
+            d.smoothnessScore = 60 + Double(s.id % 40); d.arraysMigrated = true; d.arraysExternalized = true
+            d.route = RouteSamples(lats: g.lats, lons: g.lons, speeds: g.speeds, alts: g.alts)
+            d.sensors = SensorSamples(fwd: g.fwd, lat: g.lat, vert: g.vert, ggLat: g.ggLat, ggFwd: g.ggFwd)
+            d.events = EventSamples(types: g.evTypes, lats: g.evLats, lons: g.evLons, text: g.evText)
+            d.setLapSplits(g.laps); d.refreshThumbnail(); d.recompute(AnalysisSettings()); d.recomputeSurfaceEvents(threshold: 0.4)
+            d.recording?.surfaceEventsVersion = DriveSession.currentSurfaceEventsVersion
+            c.insert(d); try c.save()
+        }
+    }
+    print("CHECK|test drives written|\(scenarios.count)")
+}
+
+@MainActor func runTestDriveChecks() async throws {
+    func check(_ name: String, _ ok: Bool) { print("CHECK|\(ok ? "pass" : "FAIL")|\(name)"); fflush(stdout) }
+    func settle(_ done: () -> Bool) async -> Bool { for _ in 0..<200 { if done() { return true }; try? await Task.sleep(for: .milliseconds(50)) }; return false }
+    UserDefaults.standard.removeObject(forKey: "ds.showTestDrives")
+    let container = try openStore("lib100.store", fresh: true), library = DriveLibrary(container: container), context = container.mainContext
+    await library.reload(); check("real and test drives are listed together", library.drives.count == 140 && library.stats?.driveCount == 140)
+    check("newest first", zip(library.drives, library.drives.dropFirst()).allSatisfy { $0.startDate >= $1.startDate })
+    _ = await settle { !library.drives.contains(where: \.needsUpgrade) }
+    let test = library.drives.filter(\.isTest), t = test.first { $0.id.key <= 100 && $0.routePointCount > 10 }!, r = library.drives.first { !$0.isTest && $0.id.key == t.id.key }!
+    check("same row number opens the right drive in each store", library.session(t.id, in: context)?.startDate == t.startDate && library.session(r.id, in: context)?.startDate == r.startDate)
+    let routes = await library.routes([t.id, r.id], maxPoints: 5000)
+    check("map routes come from the right store", routes[t.id]?.first?.latitude == t.startLatitude && (r.routePointCount < 2 || routes[r.id]?.first?.latitude == r.startLatitude))
+    let own = library.context(for: t.id, default: context); library.session(t.id, in: context)!.startPlaceName = "Testville"; try own.save()
+    check("editing a test drive is saved and listed", await settle { library.search("testville").map(\.id) == [t.id] })
+    let g = library.drives.first { !$0.isTest && $0.id == r.id }; check("and leaves the real drive alone", g == library.drives.first { $0.id == r.id } && g?.startPlaceName == r.startPlaceName)
+    library.delete([t.id], in: context)
+    check("deleting a test drive keeps the real one with that number", await settle { library.drives.count == 139 } && library.session(r.id, in: context) != nil)
+    let before = try ModelContext(container).fetchCount(FetchDescriptor<DriveSession>())
+    library.showTestDrives = false
+    check("switching off hides every test drive", await settle { library.drives.count == 100 && library.stats?.driveCount == 100 } && !library.drives.contains(where: \.isTest))
+    let again = DriveLibrary(container: container); await again.reload(); check("the switch is remembered", again.drives.count == 100)
+    library.showTestDrives = true; check("switching on brings them back", await settle { library.drives.count == 139 })
+    check("no test drive entered the real store", before == 100)
+    UserDefaults.standard.removeObject(forKey: "ds.showTestDrives")
 }

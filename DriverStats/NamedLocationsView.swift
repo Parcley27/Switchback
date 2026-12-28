@@ -128,8 +128,9 @@ struct NamedLocationsView: View {
     // MARK: - Bulk geocode
 
     private func startGeocode(forceAll: Bool) {
+        // Test drives are left out, since every lookup counts against the geocoder's rate limit.
         let targets = library.drives.filter {
-            ($0.routePointCount >= 2 || $0.needsUpgrade) && (forceAll || $0.startPlaceName == nil || $0.endPlaceName == nil)
+            !$0.isTest && ($0.routePointCount >= 2 || $0.needsUpgrade) && (forceAll || $0.startPlaceName == nil || $0.endPlaceName == nil)
         }
 
         guard !targets.isEmpty else { return }
@@ -214,7 +215,7 @@ struct NamedLocationsView: View {
             session.endPlaceName = end
             changed = true
         }
-        if changed { try? modelContext.save() }
+        if changed { library.save(modelContext) }
     }
 }
 

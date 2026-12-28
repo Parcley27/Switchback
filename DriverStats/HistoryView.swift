@@ -94,7 +94,7 @@ struct HistoryView: View {
                             showMergeConfirmation = true
                         }
                     }
-                    if selection.count >= 2 {
+                    if selection.count >= 2, !selection.contains(where: \.isTest) {
                         Button("Trip") {
                             pendingTripName = ""
                             showingTripNamePrompt = true
@@ -152,7 +152,7 @@ struct HistoryView: View {
     private var mergeCandidate: (DriveSummary, DriveSummary)? {
         guard selection.count == 2 else { return nil }
         let picked = library.drives.filter { selection.contains($0.id) }
-        guard picked.count == 2 else { return nil }
+        guard picked.count == 2, picked[0].isTest == picked[1].isTest else { return nil }
         let first  = picked[0].startDate <= picked[1].startDate ? picked[0] : picked[1]
         let second = picked[0].startDate <= picked[1].startDate ? picked[1] : picked[0]
         let gap = second.startDate.timeIntervalSince(
@@ -172,13 +172,14 @@ struct HistoryView: View {
         } else {
             sharedTrip = nil
         }
+        let context = library.context(for: a.id, default: modelContext)
         let merged = DriveSession(merging: first, with: second)
         merged.recompute(.stored())
-        modelContext.insert(merged)
+        context.insert(merged)
         merged.trip = sharedTrip
-        modelContext.delete(first)
-        modelContext.delete(second)
-        try? modelContext.save()
+        context.delete(first)
+        context.delete(second)
+        try? context.save()
         selection.removeAll()
         withAnimation { editMode = .inactive }
     }
@@ -308,7 +309,7 @@ private struct HistoryListContent: View {
                     Label("Remove from \"\(existingTrip.name)\"",
                           systemImage: "minus.circle")
                 }
-            } else {
+            } else if !session.isTest {
                 Button {
                     onNewTripFromSession(session)
                 } label: {
@@ -721,6 +722,12 @@ private struct SessionCardView: View {
                         Text(timeRange)
                             .font(.system(size: 13))
                             .foregroundStyle(.tertiary)
+
+                        if session.isTest {
+                            Text("\(Image(systemName: "flask")) Test drive")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
                     }
 
                     Spacer(minLength: 8)

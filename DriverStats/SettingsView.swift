@@ -273,6 +273,20 @@ struct SettingsView: View {
                 
             }
             
+            // MARK: Test Data
+            if TestDrives.isInstalled {
+                Section("Test Data") {
+                    Toggle(isOn: Bindable(library).showTestDrives) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Show test drives")
+                            Text("Made-up drives stored only on this device. Turn off to leave them out of History, the map, and statistics.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .tint(.green)
+                }
+            }
+
             // MARK: Storage
             Section("Storage") {
                 Button {
@@ -400,7 +414,7 @@ struct SettingsView: View {
             autoSmooth: motion.autoSmooth, smoothWindowSeconds: motion.autoSmoothWindowSeconds,
             suppressVertical: motion.suppressVerticalEvents)
         // A drive still being recorded is skipped: its stats are written when it is finished.
-        await StoreMaintenance(container: library.container).recompute(library.drives.filter { !$0.isDraft }, settings)
+        await library.forEachStore { await $0.recompute($1.filter { !$0.isDraft }, settings) }
         await library.reload()
     }
 

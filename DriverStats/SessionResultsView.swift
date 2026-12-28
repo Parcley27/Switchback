@@ -138,6 +138,7 @@ struct DriveDetailScreen: View {
     var body: some View {
         if let session {
             DriveSessionView(session: session)
+                .modelContext(library.context(for: id, default: modelContext))
         } else if isMissing {
             ContentUnavailableView("Drive not available", systemImage: "car.fill",
                                    description: Text("This drive may have been deleted on another device."))

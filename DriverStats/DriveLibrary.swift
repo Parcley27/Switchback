@@ -21,6 +21,14 @@ final class DriveLibrary {
     /// Changes whenever `drives` does; cheap to use as a task id.
     private(set) var revision = 0
 
+    /// Whether test drives, if installed, appear in lists, the map, and statistics.
+    var showTestDrives = (UserDefaults.standard.object(forKey: "ds.showTestDrives") as? Bool) ?? true {
+        didSet {
+            UserDefaults.standard.set(showTestDrives, forKey: "ds.showTestDrives")
+            setNeedsReload()
+        }
+    }
+
     let container: ModelContainer
     @ObservationIgnored private var index: DriveIndex?
     @ObservationIgnored private var searchText = SearchText()
@@ -29,6 +37,18 @@ final class DriveLibrary {
     @ObservationIgnored private var reloadAgain = false
     @ObservationIgnored private var upgradeTask: Task<Void, Never>?
     @ObservationIgnored private var tripDrives: [RowID: [DriveSummary]] = [:]
+
+    /// Opened the first time test drives are shown; nil when none are installed.
+    @ObservationIgnored private lazy var testStore: (container: ModelContainer, index: DriveIndex)? = {
+        guard TestDrives.isInstalled else { return nil }
+        do {
+            let container = try TestDrives.open()
+            return (container, try DriveIndex(storeURL: TestDrives.storeURL))
+        } catch {
+            print("[DriveLibrary] test drives could not be opened: \(error)")
+            return nil
+        }
+    }()
 
     init(container: ModelContainer) {
         self.container = container
@@ -59,29 +79,31 @@ final class DriveLibrary {
 
     func reload() async {
         let startRevision = revision
+        let test = showTestDrives ? (try? await testStore?.index.allDrives()) ?? [] : []
         do {
-            await publish(try await openIndex().allDrives(), ifStill: startRevision)
+            await publish(try await openIndex().allDrives(), test, ifStill: startRevision)
         } catch {
             print("[DriveLibrary] column read failed (\(error)); reading through SwiftData")
             guard let slow = try? await FallbackReader(modelContainer: container).allDrives() else { return }
-            await publish(slow, ifStill: startRevision)
+            await publish(slow, test, ifStill: startRevision)
         }
         upgradeIfNeeded()
     }
 
-    private struct Derived: Sendable { let stats: CachedStats; let text: SearchText; let trips: [RowID: [DriveSummary]] }
+    private struct Derived: Sendable { let drives: [DriveSummary]; let stats: CachedStats; let text: SearchText; let trips: [RowID: [DriveSummary]] }
 
-    private func publish(_ loaded: [DriveSummary], ifStill startRevision: Int) async {
+    private func publish(_ real: [DriveSummary], _ test: [DriveSummary], ifStill startRevision: Int) async {
         let old = drives
         let derived = await Task.detached(priority: .userInitiated) { [searchText, isLoaded] () -> Derived? in
+            let loaded = test.isEmpty ? real : Self.combined(real, test)
             if isLoaded && loaded == old { return nil }
-            return Derived(stats: CachedStats.build(from: loaded.filter { !$0.isDraft }),
+            return Derived(drives: loaded, stats: CachedStats.build(from: loaded.filter { !$0.isDraft }),
                            text: SearchText(loaded, reusing: searchText), trips: Self.byTrip(loaded))
         }.value
         // The list changed while this was loading (a delete, or another reload): it may be out of date.
         guard revision == startRevision else { setNeedsReload(); return }
         if let derived {
-            drives = loaded
+            drives = derived.drives
             searchText = derived.text
             tripDrives = derived.trips
             revision += 1
@@ -91,6 +113,17 @@ final class DriveLibrary {
             }
         }
         isLoaded = true
+    }
+
+    /// Both lists together, newest first. Trips live in the real store, so test drives have none.
+    private nonisolated static func combined(_ real: [DriveSummary], _ test: [DriveSummary]) -> [DriveSummary] {
+        let marked = test.map { drive in
+            var drive = drive
+            drive.id.isTest = true
+            drive.tripID = nil
+            return drive
+        }
+        return (real + marked).sorted { $0.startDate > $1.startDate }
     }
 
     /// Each trip's drives, oldest first.
@@ -104,11 +137,19 @@ final class DriveLibrary {
     /// iCloud later. A drive that fails is retried only after some other save, so this can't spin.
     private func upgradeIfNeeded() {
         guard upgradeTask == nil, drives.contains(where: { $0.needsUpgrade && !$0.isDraft }) else { return }
-        let pending = drives, threshold = AnalysisSettings.stored().surfaceThreshold
+        let threshold = AnalysisSettings.stored().surfaceThreshold
         upgradeTask = Task(priority: .utility) {
-            await StoreMaintenance(container: container).upgrade(pending, surfaceThreshold: threshold)
+            await forEachStore { await $0.upgrade($1, surfaceThreshold: threshold) }
             upgradeTask = nil
         }
+    }
+
+    /// Runs library-wide work on each store in use, with the listed drives that belong to it.
+    func forEachStore(_ work: (StoreMaintenance, [DriveSummary]) async -> Void) async {
+        let listed = drives
+        await work(StoreMaintenance(container: container), listed.filter { !$0.isTest })
+        let test = listed.filter(\.isTest)
+        if !test.isEmpty, let testStore { await work(StoreMaintenance(container: testStore.container), test) }
     }
 
     private func openIndex() throws -> DriveIndex {
@@ -120,7 +161,12 @@ final class DriveLibrary {
     }
 
     func routes(_ ids: [RowID], maxPoints: Int) async -> [RowID: [CLLocationCoordinate2D]] {
-        (try? await openIndex().routes(ids, maxPoints: maxPoints)) ?? [:]
+        var out = (try? await openIndex().routes(ids.filter { !$0.isTest }, maxPoints: maxPoints)) ?? [:]
+        let test = ids.filter(\.isTest)
+        if !test.isEmpty, let found = try? await testStore?.index.routes(test, maxPoints: maxPoints) {
+            for (id, route) in found { out[RowID(key: id.key, isTest: true)] = route }
+        }
+        return out
     }
 
     // MARK: Lookup
@@ -135,11 +181,22 @@ final class DriveLibrary {
         searchText.matches(query).map { drives[$0] }
     }
 
+    /// Where a drive has to be loaded, edited, and saved.
+    func context(for id: RowID, default context: ModelContext) -> ModelContext {
+        id.isTest ? testStore?.container.mainContext ?? context : context
+    }
+
+    /// Saves edits made through `session(_:in:)`, whichever store they were in.
+    func save(_ context: ModelContext) {
+        try? context.save()
+        if showTestDrives, let test = testStore?.container.mainContext, test.hasChanges { try? test.save() }
+    }
+
     /// Loads the full model for one drive. Nil if it was deleted, e.g. from another device.
     func session(_ id: RowID, in context: ModelContext) -> DriveSession? {
         guard let start = drives.first(where: { $0.id == id })?.startDate else { return nil }
         let descriptor = FetchDescriptor<DriveSession>(predicate: #Predicate { $0.startDate == start })
-        return (try? context.fetch(descriptor))?.first { $0.persistentModelID.rowID == id }
+        return (try? self.context(for: id, default: context).fetch(descriptor))?.first { $0.persistentModelID.rowID?.key == id.key }
     }
 
     /// Start and end of a drive's route; nil without a drawable one. Opens the recording only for
@@ -153,12 +210,12 @@ final class DriveLibrary {
 
     /// Removes drives from the list right away, then from the store.
     func delete(_ ids: Set<RowID>, in context: ModelContext) {
-        for id in ids { session(id, in: context).map(context.delete) }
+        for id in ids { session(id, in: context).map(self.context(for: id, default: context).delete) }
         drives.removeAll { ids.contains($0.id) }
         searchText = SearchText(drives, reusing: searchText)
         tripDrives = Self.byTrip(drives)
         revision += 1
-        try? context.save()
+        save(context)
         setNeedsReload()
     }
 }

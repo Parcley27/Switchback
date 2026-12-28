@@ -18,6 +18,8 @@ import SwiftData
 /// identifier rebuilt from Core Data compares equal to SwiftData's own but hashes differently.
 nonisolated struct RowID: Hashable, Sendable {
     let key: Int
+    /// Row numbers repeat between the real store and the test store.
+    var isTest = false
 }
 
 /// Everything about a drive except its recording.
@@ -40,6 +42,7 @@ nonisolated struct DriveSummary: Identifiable, Equatable, Sendable {
     var startLatitude = 0.0, startLongitude = 0.0, endLatitude = 0.0, endLongitude = 0.0
     var needsUpgrade = false
 
+    var isTest: Bool { id.isTest }
     var driveMode: DriveMode { DriveMode(rawValue: driveModeRaw) ?? .normal }
     var movingTimeSeconds: Double { max(0, durationSeconds - stoppingTimeSeconds) }
     var estimatedSizeBytes: Int { DriveSession.estimatedSizeBytes(duration: durationSeconds) }

@@ -98,3 +98,19 @@ Benchmarks/build.sh <baseline|optimized> <sim|device> <work-dir>
 This builds a separate app (`dev.PierceOxley.SwitchbackBench`) with its own data and no iCloud. Pass
 `suite=whole100`, `whole300`, `light`, `single`, `scrub`, `look`, `expect`, `check`, `library`, or
 `upgrade` as a launch argument. Run the baseline first: the optimized build starts from copies of its stores.
+
+## Test drives in the real app
+
+If `TestDrives.store` exists in the app's Application Support folder, Settings shows a **Show test
+drives** switch. The drives stay in that separate file, which never syncs, and can't be added to trips.
+
+1. Build the optimized benchmark app for a simulator and launch it with `suite=make-test-drives`.
+2. Take `TestDrives.store*` and `.TestDrives_SUPPORT` from its Application Support folder and run
+   `sqlite3 TestDrives.store "pragma wal_checkpoint(truncate)"`.
+3. Copy both to the device with `xcrun devicectl device copy to --domain-type appDataContainer
+   --domain-identifier dev.PierceOxley.Switchback --source … --destination "Library/Application Support/…"`.
+
+`suite=test-drives` checks that the two stores stay separate.
+
+To run on a device without an iCloud provisioning profile, remove the entitlements file from the
+build and set `SWIFT_ACTIVE_COMPILATION_CONDITIONS=NO_ICLOUD_SYNC`. CloudKit crashes the app otherwise.

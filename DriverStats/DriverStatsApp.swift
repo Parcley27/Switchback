@@ -22,10 +22,17 @@ struct DriverStatsApp: App {
         ])
         // Drives sync through the user's private iCloud database so a new phone or a reinstall
         // gets the full history instead of an empty local store.
+        // CloudKit crashes an app signed without the iCloud entitlement, so such builds must set
+        // NO_ICLOUD_SYNC. Never set it for a release.
+        #if NO_ICLOUD_SYNC
+        let database = ModelConfiguration.CloudKitDatabase.none
+        #else
+        let database = ModelConfiguration.CloudKitDatabase.private("iCloud.dev.PierceOxley.Switchback")
+        #endif
         let syncedConfiguration = ModelConfiguration(
             schema: schema,
             isStoredInMemoryOnly: false,
-            cloudKitDatabase: .private("iCloud.dev.PierceOxley.Switchback")
+            cloudKitDatabase: database
         )
 
         do {
