@@ -123,7 +123,7 @@ struct HistoryView: View {
         .alert("Name This Trip", isPresented: $showingTripNamePrompt) {
             TextField("e.g. Road Trip, Daily Commute", text: $pendingTripName)
             Button("Create") { performCreateTrip() }
-            Button("Cancel", role: .cancel) {}
+            Button("Cancel", role: .cancel) { quickTripSession = nil }
         }
         .sheet(item: $pendingNewTrip) { trip in
             NavigationStack {
@@ -162,6 +162,12 @@ struct HistoryView: View {
     }
 
     private func performMerge() {
+        DriveWrites.exclusively(mergeSelection)
+        selection.removeAll()
+        withAnimation { editMode = .inactive }
+    }
+
+    private func mergeSelection() {
         guard let (a, b) = mergeCandidate,
               let first = library.session(a.id, in: modelContext),
               let second = library.session(b.id, in: modelContext) else { return }
@@ -173,34 +179,28 @@ struct HistoryView: View {
             sharedTrip = nil
         }
         let context = library.context(for: a.id, default: modelContext)
-        let merged = DriveSession(merging: first, with: second)
-        merged.recompute(.stored())
+        let merged = DriveSession.merged(first, second, .stored())
         context.insert(merged)
         merged.trip = sharedTrip
         context.delete(first)
         context.delete(second)
         try? context.save()
-        selection.removeAll()
-        withAnimation { editMode = .inactive }
     }
 
     // MARK: - Trip creation
 
     private func performCreateTrip() {
         let trimmed = pendingTripName.trimmingCharacters(in: .whitespaces)
+        let picked = quickTripSession.map { [$0] } ?? selection
+        guard !picked.isEmpty else { return }
         let trip = Trip(name: trimmed.isEmpty ? "Trip" : trimmed)
         modelContext.insert(trip)
-        if let single = quickTripSession {
-            library.session(single, in: modelContext)?.trip = trip
-            quickTripSession = nil
-        } else {
-            guard selection.count >= 2 else { return }
-            let picked = selection.compactMap { library.session($0, in: modelContext) }
-            guard picked.count >= 2 else { return }
-            for session in picked { session.trip = trip }
+        for id in picked { library.edit(id, in: modelContext) { $0.trip = trip } }
+        if quickTripSession == nil {
             selection.removeAll()
             withAnimation { editMode = .inactive }
         }
+        quickTripSession = nil
         try? modelContext.save()
         pendingNewTrip = trip
     }
@@ -244,8 +244,11 @@ private struct HistoryListContent: View {
                 result = result.filter { $0.startDate >= cutoff }
             }
         } else if useCustomRange {
-            let endOfDay = Calendar.current.date(byAdding: .day, value: 1, to: customEndDate) ?? customEndDate
-            result = result.filter { $0.startDate >= customStartDate && $0.startDate < endOfDay }
+            // Whole days, whatever time of day the pickers carry.
+            let cal = Calendar.current
+            let from = cal.startOfDay(for: customStartDate)
+            let to = cal.date(byAdding: .day, value: 1, to: cal.startOfDay(for: customEndDate)) ?? customEndDate
+            result = result.filter { $0.startDate >= from && $0.startDate < to }
         }
 
         if let durationFilter = activeDurationFilter {
@@ -297,19 +300,21 @@ private struct HistoryListContent: View {
         NavigationLink(destination: DriveDetailScreen(id: session.id)) {
             SessionCardView(session: session)
         }
+        // A drive that is still being recorded can't be erased, merged, or added to a trip.
+        .deleteDisabled(session.isDraft)
+        .selectionDisabled(session.isDraft)
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
         .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
         .contextMenu {
             if let tripID = session.tripID, let existingTrip = trips.first(where: { $0.persistentModelID.rowID == tripID }) {
                 Button(role: .destructive) {
-                    library.session(session.id, in: modelContext)?.trip = nil
-                    try? modelContext.save()
+                    library.edit(session.id, in: modelContext) { $0.trip = nil }
                 } label: {
                     Label("Remove from \"\(existingTrip.name)\"",
                           systemImage: "minus.circle")
                 }
-            } else if !session.isTest {
+            } else if !session.isTest, !session.isDraft {
                 Button {
                     onNewTripFromSession(session)
                 } label: {
@@ -319,8 +324,7 @@ private struct HistoryListContent: View {
                     Menu("Add to Trip") {
                         ForEach(trips) { trip in
                             Button(trip.name) {
-                                library.session(session.id, in: modelContext)?.trip = trip
-                                try? modelContext.save()
+                                library.edit(session.id, in: modelContext) { $0.trip = trip }
                             }
                         }
                     }

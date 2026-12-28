@@ -107,9 +107,30 @@ extension SwitchbackTests {
             #expect(library.stats?.driveCount == 5)
             library.delete([library.drives[0].id], in: store.context)
             let updated = await settles(within: 2) { library.stats?.driveCount == 4 }
-            withKnownIssue("delete() edits the list itself, so the reload sees no change and keeps the old totals") {
-                #expect(updated)
-            }
+            #expect(updated)
+        }
+
+        @Test func theLastOfSeveralSettingChangesWins() async throws {
+            let (_, library) = try await filled()
+            library.recomputeAll(AnalysisSettings(hardThreshold: 0.9), after: .zero)
+            library.recomputeAll(AnalysisSettings(hardThreshold: 0.1), after: .milliseconds(50))
+            library.recomputeAll(AnalysisSettings(hardThreshold: 0.8), after: .milliseconds(50))
+            #expect(library.recomputeState == .waiting)
+            #expect(await settles { library.recomputeState == .idle })
+            #expect(library.drives.allSatisfy { $0.hardBrakingCount == 0 })
+            #expect(!UserDefaults.standard.bool(forKey: "ds.recomputePending"))
+        }
+
+        @Test func aRecomputeCutOffByClosingTheAppResumes() async throws {
+            let (_, library) = try await filled()
+            library.resumeRecompute()
+            #expect(library.recomputeState == .idle)   // nothing pending
+            let threshold = UserDefaults.standard.object(forKey: "ds.hardThreshold")
+            defer { UserDefaults.standard.set(threshold, forKey: "ds.hardThreshold") }
+            UserDefaults.standard.set(0.9, forKey: "ds.hardThreshold")
+            UserDefaults.standard.set(true, forKey: "ds.recomputePending")
+            library.resumeRecompute()
+            #expect(await settles { library.recomputeState == .idle && library.drives.allSatisfy { $0.hardBrakingCount == 0 } })
         }
 
         @Test func mergingReplacesBothDrives() async throws {

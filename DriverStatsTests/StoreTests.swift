@@ -98,9 +98,7 @@ extension SwitchbackTests {
             store.context.insert(makeOldFormatDrive()); try store.context.save()
             let index = try DriveIndex(storeURL: store.url), id = try #require(try await index.allDrives().first?.id)
             let before = try await index.routes([id], maxPoints: 100)
-            withKnownIssue("Trip pictures made during the upgrade leave out drives still waiting, and are then kept") {
-                #expect(before[id]?.isEmpty == false)
-            }
+            #expect(before[id]?.isEmpty == false)
             await StoreMaintenance(container: store.container).upgrade(try await index.allDrives(), surfaceThreshold: 0.4)
             #expect(try await index.routes([id], maxPoints: 100)[id]?.count == 120)
         }
@@ -128,12 +126,39 @@ extension SwitchbackTests {
             #expect(open.hardBrakingCount == 2)
             await StoreMaintenance(container: store.container).recompute(try await store.summaries(), AnalysisSettings(hardThreshold: 0.9))
             #expect(try store.reloaded(referenceDate)?.hardBrakingCount == 0)
-            open.startPlaceName = "Renamed"; try store.context.save()
+            open.edit { $0.startPlaceName = "Renamed" }
             let saved = try #require(try store.reloaded(referenceDate))
             #expect(saved.startPlaceName == "Renamed")
-            withKnownIssue("Saving from the open screen writes back every value it loaded, undoing the recompute") {
-                #expect(saved.hardBrakingCount == 0)
-            }
+            #expect(saved.hardBrakingCount == 0)
+        }
+
+        /// Same, but the drive was opened before its upgrade had attached the packed recording.
+        @Test func editingADriveOpenedBeforeItsUpgradeKeepsTheRecording() async throws {
+            let store = try TestStore()
+            store.context.insert(makeOldFormatDrive()); try store.context.save()
+            let open = try #require(try store.context.fetch(FetchDescriptor<DriveSession>()).first)
+            #expect(open.recording == nil)
+            await StoreMaintenance(container: store.container).upgrade(try await store.summaries(), surfaceThreshold: 0.4)
+            open.edit { $0.startPlaceName = "Renamed" }
+            let saved = try #require(try store.reloaded(referenceDate))
+            #expect(saved.startPlaceName == "Renamed" && saved.recordings?.count == 1 && saved.recording?.routePointCount == 120)
+            #expect(open.recording?.routePointCount == 120)
+            #expect(try ModelContext(store.container).fetchCount(FetchDescriptor<DriveRecording>()) == 1)
+        }
+
+        /// Renames made while every drive is being recomputed: neither side may undo the other.
+        @Test func editsDuringARecomputeAreNotLost() async throws {
+            let store = try TestStore()
+            for i in 0..<40 { store.context.insert(makeDrive(start: referenceDate + Double(i) * 600, seconds: 60)) }
+            try store.context.save()
+            let open = try store.context.fetch(FetchDescriptor<DriveSession>(sortBy: [SortDescriptor(\.startDate)]))
+            let listed = try await store.summaries(), maintenance = StoreMaintenance(container: store.container)
+            async let pass: Void = maintenance.recompute(listed, AnalysisSettings(hardThreshold: 0.9))
+            for (i, d) in open.enumerated() { d.edit { $0.startPlaceName = "Place \(i)" }; await Task.yield() }
+            await pass
+            let after = try await store.summaries().reversed()
+            #expect(after.map(\.startPlaceName) == (0..<40).map { "Place \($0)" })
+            #expect(after.allSatisfy { $0.hardBrakingCount == 0 })
         }
 
         @Test func eraseRemovesDrivesAndRecordingsButNotPlacesOrTrips() async throws {

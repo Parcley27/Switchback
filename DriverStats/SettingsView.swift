@@ -10,8 +10,6 @@ import SwiftUI
 struct SettingsView: View {
     @Bindable var motion: MotionManager
     @Environment(DriveLibrary.self) private var library
-    @AppStorage("ds.autoPause") private var autoPause: Bool = true
-    @AppStorage("ds.backgroundRecording") private var backgroundRecording: Bool = false
     @AppStorage("ds.showDrivingScore") private var showDrivingScore: Bool = true
     @AppStorage("ds.feltDirection") private var feltDirection: Bool = false
     @AppStorage("ds.storeRawData") private var storeRawData: Bool = true
@@ -21,8 +19,6 @@ struct SettingsView: View {
 
     @Environment(\.openURL) var openURL
 
-    @State private var needsRecompute = false
-    @State private var isRecomputing = false
     @State private var showEraseConfirmation = false
     @State private var showClearThumbnailConfirmation = false
     @State private var showClearStatsConfirmation = false
@@ -71,17 +67,6 @@ struct SettingsView: View {
                     }
                     .padding(.vertical, 4)
                 }
-
-                Toggle("Auto-pause when stopped", isOn: $autoPause).tint(.green)
-
-                Toggle(isOn: $backgroundRecording) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Background recording")
-                        Text("Keep logging with the screen off (needs Always location access).")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                .tint(.green)
 
                 Toggle(isOn: $keepScreenOn) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -150,15 +135,15 @@ struct SettingsView: View {
             } header: {
                 Text("Detection Thresholds")
             } footer: {
-                if needsRecompute || isRecomputing {
+                if library.recomputeState != .idle {
                     HStack(spacing: 6) {
-                        if isRecomputing {
+                        if library.recomputeState == .running {
                             ProgressView().controlSize(.mini)
                         } else {
                             Image(systemName: "arrow.triangle.2.circlepath")
                                 .font(.footnote)
                         }
-                        Text(isRecomputing ? "Recomputing session history…" : "Changes apply in a moment…")
+                        Text(library.recomputeState == .running ? "Recomputing session history…" : "Changes apply in a moment…")
                     }
                     .foregroundStyle(.secondary)
                     .font(.footnote)
@@ -342,8 +327,6 @@ struct SettingsView: View {
                     motion.autoSmoothWindowSeconds = 0.50
                     motion.autoSmooth              = true
                     motion.suppressVerticalEvents  = true
-                    autoPause              = true
-                    backgroundRecording    = false
                     keepScreenOn           = false
                     mergeWindowMinutes     = 15
                 } label: {
@@ -368,20 +351,7 @@ struct SettingsView: View {
         }
         .listStyle(.insetGrouped)
         .navigationTitle("Settings")
-        .onChange(of: motion.hardThresholdG)          { needsRecompute = true }
-        .onChange(of: motion.surfaceThresholdG)       { needsRecompute = true }
-        .onChange(of: motion.autoSmoothWindowSeconds) { needsRecompute = true }
-        .onChange(of: motion.autoSmooth)              { needsRecompute = true }
-        .onChange(of: motion.suppressVerticalEvents)  { needsRecompute = true }
-        .task(id: needsRecompute) {
-            guard needsRecompute else { return }
-            try? await Task.sleep(for: .seconds(1.5))
-            guard !Task.isCancelled else { return }
-            needsRecompute = false
-            isRecomputing = true
-            await recomputeAllSessions()
-            isRecomputing = false
-        }
+        .onChange(of: analysisSettings) { library.recomputeAll(analysisSettings) }
         .alert("Erase All Drives?", isPresented: $showEraseConfirmation) {
             Button("Erase All", role: .destructive, action: eraseAllDrives)
             Button("Cancel", role: .cancel) {}
@@ -408,14 +378,11 @@ struct SettingsView: View {
         }
     }
 
-    private func recomputeAllSessions() async {
-        let settings = AnalysisSettings(
+    private var analysisSettings: AnalysisSettings {
+        AnalysisSettings(
             hardThreshold: motion.hardThresholdG, surfaceThreshold: motion.surfaceThresholdG,
             autoSmooth: motion.autoSmooth, smoothWindowSeconds: motion.autoSmoothWindowSeconds,
             suppressVertical: motion.suppressVerticalEvents)
-        // A drive still being recorded is skipped: its stats are written when it is finished.
-        await library.forEachStore { await $0.recompute($1.filter { !$0.isDraft }, settings) }
-        await library.reload()
     }
 
     private func eraseAllDrives() {

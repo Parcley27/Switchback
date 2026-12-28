@@ -49,6 +49,7 @@ nonisolated struct CachedStats: Codable, Equatable, Sendable {
     /// Folds every drive into the totals in one pass. `drives` must be newest first, without drafts.
     static func build(from drives: [DriveSummary]) -> CachedStats {
         let n = drives.count
+        var scored = 0  // connecting drives have no sensor data and no score
         var dur = 0.0, moving = 0.0, stopping = 0.0, dist = 0.0, speed = 0.0, movingSpeed = 0.0
         var score = 0.0, net = 0.0, rms = 0.0, jerk = 0.0
         var stops = 0, accel = 0, brake = 0, corner = 0, surface = 0, bytes = 0, laps = 0
@@ -66,7 +67,10 @@ nonisolated struct CachedStats: Codable, Equatable, Sendable {
         for d in drives {
             dur += d.durationSeconds; moving += d.movingTimeSeconds; stopping += d.stoppingTimeSeconds
             dist += d.totalDistanceM; speed += d.avgSpeedMps; movingSpeed += d.avgMovingSpeedMps
-            score += d.smoothnessScore; net += d.peakNetAccel; rms += d.rmsNet; jerk += d.peakNetJerk
+            if d.driveModeRaw != 3 {  // 3 = auto-generated
+                scored += 1; score += d.smoothnessScore; net += d.peakNetAccel; rms += d.rmsNet; jerk += d.peakNetJerk
+                bestScore = max(bestScore, d.smoothnessScore); worstScore = min(worstScore, d.smoothnessScore)
+            }
             stops += d.stopCount; accel += d.hardAccelCount; brake += d.hardBrakingCount
             corner += d.hardCorneringCount; surface += d.surfaceEventCount
             bytes += d.estimatedSizeBytes; laps += d.lapSplitCount
@@ -75,7 +79,6 @@ nonisolated struct CachedStats: Codable, Equatable, Sendable {
             let km = d.totalDistanceM / 1000
             longest = max(longest, km); if km > 0 { shortest = min(shortest, km) }
             top = max(top, d.maxSpeedMps)
-            bestScore = max(bestScore, d.smoothnessScore); worstScore = min(worstScore, d.smoothnessScore)
             bestNet = max(bestNet, d.peakNetAccel); bestFwd = max(bestFwd, d.peakForward)
             bestBrake = max(bestBrake, abs(d.peakBraking))
             bestCorner = max(bestCorner, max(d.peakRight, abs(d.peakLeft)))
@@ -86,7 +89,7 @@ nonisolated struct CachedStats: Codable, Equatable, Sendable {
             day = calendar.dateInterval(of: .day, for: d.startDate)
         }
 
-        let count = Double(max(n, 1))
+        let count = Double(max(n, 1)), scoredCount = Double(max(scored, 1))
         func orZero(_ x: Double) -> Double { x.isFinite ? x : 0 }
         // Span from earliest to latest drive, minimum one week
         let span = n == 0 ? 0 : drives[0].startDate.timeIntervalSince(drives[n - 1].startDate)
@@ -97,17 +100,17 @@ nonisolated struct CachedStats: Codable, Equatable, Sendable {
             totalStops: stops, totalDistanceM: dist,
             longestDriveKm: orZero(longest), avgDistanceKm: dist / 1000 / count,
             avgOverallSpeedMps: speed / count, avgMovingSpeedMps: movingSpeed / count, topSpeedMps: orZero(top),
-            avgScore: score / count, bestScore: orZero(bestScore), worstScore: orZero(worstScore),
+            avgScore: score / scoredCount, bestScore: orZero(bestScore), worstScore: orZero(worstScore),
             totalHardAccel: accel, totalHardBraking: brake, totalHardCornering: corner, totalSurfaceEvents: surface,
-            bestPeakNet: orZero(bestNet), avgPeakNet: net / count,
+            bestPeakNet: orZero(bestNet), avgPeakNet: net / scoredCount,
             bestPeakForward: orZero(bestFwd), bestPeakBraking: orZero(bestBrake), bestPeakCornering: orZero(bestCorner),
-            avgRmsNet: rms / count,
-            trendScores: drives.prefix(12).reversed().map { Int($0.smoothnessScore) },
+            avgRmsNet: rms / scoredCount,
+            trendScores: drives.lazy.filter { $0.driveModeRaw != 3 }.prefix(12).reversed().map { Int($0.smoothnessScore) },
             shortestDriveKm: orZero(shortest), totalDaysWithDrives: days,
             avgDrivesPerWeek: n == 0 ? 0 : Double(n) / max(1.0, span / (7 * 24 * 3600)),
             totalRawBytes: bytes,
             normalSessionCount: modes[0], offroadSessionCount: modes[1], racingSessionCount: modes[2],
-            bestPeakJerk: orZero(bestJerk), avgPeakJerk: jerk / count, totalLapSplits: laps)
+            bestPeakJerk: orZero(bestJerk), avgPeakJerk: jerk / scoredCount, totalLapSplits: laps)
     }
 }
 

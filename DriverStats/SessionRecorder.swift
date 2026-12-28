@@ -14,7 +14,14 @@ import SwiftData
 // SessionResult. Any orphaned drafts from a prior crash are recovered on next launch.
 @MainActor
 final class SessionRecorder: ObservableObject {
-    private(set) var draft: DriveSession?
+    private(set) var draft: DriveSession? {
+        didSet {
+            if let oldValue { Self.running.remove(oldValue.persistentModelID) }
+            if let draft { Self.running.insert(draft.persistentModelID) }
+        }
+    }
+    /// Drafts being recorded by this process, in any window, so recovery leaves them alone.
+    private static var running: Set<PersistentIdentifier> = []
     private weak var locationRef: LocationManager?
     private weak var motionRef: MotionManager?
     private var contextRef: ModelContext?
@@ -46,6 +53,13 @@ final class SessionRecorder: ObservableObject {
         motionRef = motion
         contextRef = context
 
+        draft = insertDraft(in: context)
+
+        keepAlive.start()
+        startSnapshotLoop()
+    }
+
+    private func insertDraft(in context: ModelContext) -> DriveSession {
         let session = DriveSession()
         session.startDate = Date()
         session.isDraft = true
@@ -53,10 +67,20 @@ final class SessionRecorder: ObservableObject {
         session.draftUpdatedAt = Date()
         context.insert(session)
         try? context.save()
-        draft = session
+        return session
+    }
 
-        keepAlive.start()
-        startSnapshotLoop()
+    /// The draft, or a new one if its row is gone (deleted on another device). Saving into a
+    /// deleted row would silently lose the drive.
+    private func savedDraft(in context: ModelContext) -> DriveSession {
+        if let draft {
+            let id = draft.persistentModelID
+            let row = FetchDescriptor<DriveSession>(predicate: #Predicate { $0.persistentModelID == id })
+            if (try? ModelContext(context.container).fetchCount(row)) != 0 { return draft }
+        }
+        let new = insertDraft(in: context)
+        draft = new
+        return new
     }
 
     // Cancel the periodic timer before calling motion.endSession() so the last snapshot
@@ -67,21 +91,15 @@ final class SessionRecorder: ObservableObject {
     }
 
     // Apply the final SessionResult to the draft and clear isDraft. Returns the session.
-    // Falls back to inserting a fresh session if no draft is available.
+    // Inserts a fresh session if no draft is available.
     func finalize(result: SessionResult, context: ModelContext) -> DriveSession {
         snapshotTask?.cancel()
         snapshotTask = nil
         keepAlive.stop()
 
-        let session: DriveSession
-        if let existing = draft {
-            existing.apply(result: result)
-            existing.isDraft = false
-            session = existing
-        } else {
-            session = DriveSession(result: result)
-            context.insert(session)
-        }
+        let session = savedDraft(in: context)
+        session.apply(result: result)
+        session.isDraft = false
         try? context.save()
         draft = nil
         locationRef = nil
@@ -101,6 +119,7 @@ final class SessionRecorder: ObservableObject {
         guard let drafts = try? context.fetch(descriptor), !drafts.isEmpty else { return }
         let staleCutoff = Date().addingTimeInterval(-Self.foreignDraftStaleSeconds)
         let orphans = drafts.filter { session in
+            if Self.running.contains(session.persistentModelID) { return false }
             if session.draftDeviceID == Self.deviceID { return true }
             // Another device's draft (or a legacy draft with no stamp): only recover it if
             // its recorder has stopped snapshotting, i.e. that app crashed mid-drive.
@@ -109,6 +128,7 @@ final class SessionRecorder: ObservableObject {
         guard !orphans.isEmpty else { return }
         let settings = AnalysisSettings.stored()
         for orphan in orphans {
+            orphan.deriveStopsFromRoute()  // the score depends on moving time
             orphan.recompute(settings)
             orphan.refreshThumbnail()
             orphan.isDraft = false
@@ -129,10 +149,11 @@ final class SessionRecorder: ObservableObject {
     }
 
     private func snapshot() {
-        guard let draft,
+        guard draft != nil,
               let loc = locationRef,
               let mot = motionRef,
               let ctx = contextRef else { return }
+        let draft = savedDraft(in: ctx)
 
         draft.route = RouteSamples(track: loc.trackPoints)
 
@@ -142,6 +163,9 @@ final class SessionRecorder: ObservableObject {
             draft.totalDistanceM  = stats.totalDistanceM
             draft.maxSpeedMps     = stats.maxSpeedMps
             draft.avgSpeedMps     = stats.avgSpeedMps
+            draft.avgMovingSpeedMps   = stats.avgMovingSpeedMps
+            draft.stoppingTimeSeconds = stats.stoppingTimeSeconds
+            draft.stopCount           = stats.stopCount
         }
 
         draft.sensors = SensorSamples(fwd: mot.rawSessionFwd, lat: mot.rawSessionLat, vert: mot.rawSessionVert,

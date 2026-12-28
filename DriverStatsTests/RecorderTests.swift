@@ -63,10 +63,8 @@ extension SwitchbackTests {
             store.context.insert(draft(device: SessionRecorder.deviceID, updated: Date())); try store.context.save()
             SessionRecorder().recoverDrafts(context: ModelContext(store.container))
             let d = try #require(try store.reloaded(referenceDate))
-            withKnownIssue("Snapshots leave out stopped time and moving speed, and recovery doesn't derive them") {
-                #expect(d.stoppingTimeSeconds > 0)
-                #expect(d.avgMovingSpeedMps > 0)
-            }
+            #expect(d.stoppingTimeSeconds > 0)
+            #expect(d.avgMovingSpeedMps > 0)
         }
 
         @Test func aDriveKilledBeforeTheFirstSnapshotDoesNotStayADraft() throws {
@@ -95,9 +93,7 @@ extension SwitchbackTests {
             defer { recorder.keepAlive.stop(); recorder.cancelTimer() }
             SessionRecorder().recoverDrafts(context: ModelContext(store.container))
             let saved = try #require(try ModelContext(store.container).fetch(FetchDescriptor<DriveSession>()).first)
-            withKnownIssue("Recovery treats this device's own running drive as a crashed one") {
-                #expect(saved.isDraft)
-            }
+            #expect(saved.isDraft)
         }
 
         @Test func erasingAllDrivesMidRecordingKeepsTheRecording() async throws {
@@ -106,9 +102,19 @@ extension SwitchbackTests {
             await StoreMaintenance(container: store.container).deleteAllDrives()
             _ = recorder.finalize(result: result(), context: store.context)
             let kept = try store.count()
-            withKnownIssue("Stop writes to the erased draft, so the finished drive is never saved") {
-                #expect(kept == 1)
-            }
+            #expect(kept == 1)
+        }
+
+        /// E.g. deleted from another device while this one is recording it.
+        @Test func aDraftWhoseRowIsGoneIsSavedAsANewDrive() throws {
+            let store = try TestStore(), recorder = SessionRecorder()
+            recorder.begin(location: LocationManager(), motion: MotionManager(), context: store.context)
+            let other = ModelContext(store.container)
+            try other.fetch(FetchDescriptor<DriveSession>()).forEach(other.delete); try other.save()
+            _ = recorder.finalize(result: result(), context: store.context)
+            #expect(try store.count() == 1)
+            let saved = try #require(try store.reloaded(referenceDate))
+            #expect(!saved.isDraft && saved.route.count == 60)
         }
 
         @Test func deletingTheRunningDriveInHistoryDoesNotLoseIt() async throws {
@@ -118,9 +124,7 @@ extension SwitchbackTests {
             library.delete(Set(library.drives.map(\.id)), in: store.context)
             _ = recorder.finalize(result: result(), context: store.context)
             let kept = try store.count()
-            withKnownIssue("History lists the running drive; deleting it there discards everything at Stop") {
-                #expect(kept == 1)
-            }
+            #expect(kept == 1)
         }
 
         @Test func gpsPointsWithoutAFixAreNotRecorded() async {

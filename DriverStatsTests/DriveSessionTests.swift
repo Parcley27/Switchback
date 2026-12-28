@@ -64,10 +64,8 @@ extension SwitchbackTests {
         @Test func splittingAndMergingKeepTheDriveMode() {
             let trail = makeDrive(seconds: 60), next = makeDrive(start: referenceDate + 120, seconds: 60)
             trail.driveMode = .offroad; next.driveMode = .offroad
-            withKnownIssue("Halves of a split drive, and two merged drives of the same mode, go back to Normal") {
-                #expect(DriveSession(splitting: trail, at: 30, isFirst: true).driveMode == .offroad)
-                #expect(DriveSession(merging: trail, with: next).driveMode == .offroad)
-            }
+            #expect(DriveSession(splitting: trail, at: 30, isFirst: true).driveMode == .offroad)
+            #expect(DriveSession(merging: trail, with: next).driveMode == .offroad)
         }
 
         @Test func mergingJoinsInTimeOrder() {
@@ -81,6 +79,7 @@ extension SwitchbackTests {
                 #expect(m.stopCount == 5 && m.totalDistanceM == early.totalDistanceM + late.totalDistanceM)
                 #expect(m.startPlaceName == "Home" && m.endPlaceName == "Work" && m.lapSplitSeconds == [20, 21] && m.recording?.lapSplitCount == 2)
                 #expect(m.hardBrakingCount == 1)   // seeded; recompute() then counts across the joined samples
+                #expect(DriveSession.merged(early, late, AnalysisSettings()).smoothnessScore > 0)
                 m.recompute(AnalysisSettings())
                 #expect(m.smoothnessScore > 0 && m.hardBrakingCount == 1)
             }
@@ -92,10 +91,8 @@ extension SwitchbackTests {
             noRaw.hardBrakingCount = 7
             let merged = DriveSession(merging: raw, with: noRaw)
             #expect(merged.hardBrakingCount == raw.hardBrakingCount + 7)
-            merged.recompute(AnalysisSettings())
-            withKnownIssue("recompute() replaces the combined stats with those of the half that has samples") {
-                #expect(merged.hardBrakingCount == raw.hardBrakingCount + 7)
-            }
+            let finished = DriveSession.merged(raw, noRaw, AnalysisSettings())
+            #expect(finished.hardBrakingCount == raw.hardBrakingCount + 7 && finished.smoothnessScore < raw.smoothnessScore)
         }
 
         @Test func recomputeWithoutSamplesLeavesStatsAlone() {
@@ -143,9 +140,7 @@ extension SwitchbackTests {
             let real = DriveRecording(); real.store(sampleRoute(seconds: 120)); real.key = "~"   // loses a tie, as half of random keys do
             later.insert(real); real.drive = drive; try later.save()
             let shown = try #require(try store.reloaded(referenceDate))
-            withKnownIssue("The upgrade makes an empty recording for the drive, which can win over the real one") {
-                #expect(shown.route.count == 120)
-            }
+            #expect(shown.route.count == 120)
             #expect(shown.recordings?.contains { $0.routePointCount == 120 } == true)   // hidden, not destroyed
         }
     }

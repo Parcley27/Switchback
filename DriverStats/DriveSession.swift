@@ -207,13 +207,7 @@ final class DriveSession {
         peakNetJerk = s.peakNetJerk
         avgNetJerk = s.avgNetJerk
         surfaceEventCount = s.surfaceEventCount
-        let movingMin = max(1.0, s.movingTimeSeconds / 60)
-        let hardEvents = Double(s.hardAccelCount + s.hardBrakingCount + s.hardCorneringCount)
-        let hardPerMin = hardEvents / movingMin
-        smoothnessScore = max(0, min(100, 100
-            - 20 * hardPerMin
-            - 30 * min(max(s.rmsNet, 0), 1)
-            - 8  * min(max(s.peakNetJerk / 10, 0), 1)))
+        updateScore()
         route = RouteSamples(track: result.track)
         sensors = SensorSamples(fwd: result.rawFwd, lat: result.rawLat, vert: result.rawVert,
                                 ggLat: result.ggSamples.map(\.lat), ggFwd: result.ggSamples.map(\.fwd))
@@ -229,9 +223,16 @@ final class DriveSession {
 
     // MARK: - Merge initializer
 
-    /// Creates a combined session from two sessions recorded on the same trip.
-    /// Call recompute() immediately after inserting into the model context to derive
-    /// accurate RMS, peak, and smoothness values from the concatenated raw arrays.
+    /// The combined drive with its final stats. Without raw samples for both halves the stats stay
+    /// the combination of the two; recomputing would drop the events of the half that has none.
+    static func merged(_ a: DriveSession, _ b: DriveSession, _ settings: AnalysisSettings) -> DriveSession {
+        let merged = DriveSession(merging: a, with: b)
+        if a.sensors.fwd.isEmpty == b.sensors.fwd.isEmpty { merged.recompute(settings) }
+        return merged
+    }
+
+    /// Creates a combined session from two sessions recorded on the same trip. Its averages are
+    /// only estimates; use `merged` for accurate ones.
     init(merging a: DriveSession, with b: DriveSession) {
         let first  = a.startDate <= b.startDate ? a : b
         let second = a.startDate <= b.startDate ? b : a
@@ -313,7 +314,8 @@ final class DriveSession {
         hardCorneringCount = first.hardCorneringCount + second.hardCorneringCount
         surfaceEventCount  = first.surfaceEventCount  + second.surfaceEventCount
 
-        smoothnessScore    = 0  // replaced by recompute()
+        driveModeRaw       = first.driveModeRaw == second.driveModeRaw ? first.driveModeRaw : DriveMode.normal.rawValue
+        updateScore()
         arraysMigrated     = true
         arraysExternalized = true
     }
@@ -376,6 +378,7 @@ final class DriveSession {
         peakNetAccel = 0; avgNetAccel = 0; rmsNet = 0; peakNetJerk = 0; avgNetJerk = 0
         surfaceEventCount = 0; smoothnessScore = 0
         lapSplitSeconds = []
+        driveModeRaw = original.driveModeRaw
         refreshThumbnail()
         arraysMigrated = true
         arraysExternalized = true
@@ -477,9 +480,25 @@ final class DriveSession {
 
     // MARK: - Recording access
 
-    /// The packed recording, if this drive has one. Every device picks the same copy.
+    /// The packed recording, if this drive has one. Every device picks the same copy, and a copy
+    /// without a route never hides one that has it.
     var recording: DriveRecording? {
-        recordings?.max { ($0.revision, $1.key) < ($1.revision, $0.key) }
+        recordings?.max {
+            (min(1, $0.routePointCount), $0.revision, $1.key) < (min(1, $1.routePointCount), $1.revision, $0.key)
+        }
+    }
+
+    /// Changes and saves this drive. It is read again first, because saving writes back every value
+    /// that was loaded, including ones a background pass has since replaced.
+    func edit(_ change: (DriveSession) -> Void) {
+        DriveWrites.exclusively {
+            guard let context = modelContext else { return }
+            let id = persistentModelID
+            let descriptor = FetchDescriptor<DriveSession>(predicate: #Predicate { $0.persistentModelID == id })
+            guard let current = try? context.fetch(descriptor).first else { return }
+            change(current)
+            try? context.save()
+        }
     }
 
     private func writableRecording() -> DriveRecording {
@@ -531,6 +550,9 @@ final class DriveSession {
     func upgradeRecording(surfaceThreshold: Double) {
         if recording?.packedRoute == nil {
             let (route, sensors, events) = (route, sensors, events)
+            // iCloud can deliver a drive before its recording. An empty copy made now could be
+            // picked over the real one, so wait for it.
+            guard route.count > 0 || !sensors.fwd.isEmpty || !sensors.ggLat.isEmpty else { return }
             let new = writableRecording()
             new.store(route)
             new.packedSensors = TrackCodec.encode(sensors)
@@ -587,12 +609,25 @@ final class DriveSession {
         peakJerkForward = a.jerkForward; peakJerkBraking = a.jerkBraking
         peakJerkRight = a.jerkRight; peakJerkLeft = a.jerkLeft; peakNetJerk = a.jerkNet
 
+        updateScore()
+    }
+
+    private func updateScore() {
+        guard driveModeRaw != DriveMode.autoGenerated.rawValue else { return }  // never scored
         let movingMin = max(1.0, movingTimeSeconds / 60)
-        let hard = Double(a.hardAccel + a.hardBraking + a.hardCornering)
+        let hard = Double(hardAccelCount + hardBrakingCount + hardCorneringCount)
         smoothnessScore = max(0, min(100, 100
             - 20 * (hard / movingMin)
-            - 30 * min(max(a.rmsNet, 0), 1)
-            - 8  * min(max(a.jerkNet / 10, 0), 1)))
+            - 30 * min(max(rmsNet, 0), 1)
+            - 8  * min(max(peakNetJerk / 10, 0), 1)))
+    }
+
+    /// Stopped time and moving speed from the route, for a drive cut off before they were saved.
+    func deriveStopsFromRoute() {
+        let speeds = route.speeds
+        guard stoppingTimeSeconds == 0, !speeds.isEmpty else { return }
+        stoppingTimeSeconds = durationSeconds * Double(speeds.count { $0 < 0.5 }) / Double(speeds.count)
+        avgMovingSpeedMps = totalDistanceM / max(1, movingTimeSeconds)
     }
 
     /// Rebuilds surface-event annotations from the stored raw vertical samples.

@@ -114,3 +114,12 @@ drives** switch. The drives stay in that separate file, which never syncs, and c
 
 To run on a device without an iCloud provisioning profile, remove the entitlements file from the
 build and set `SWIFT_ACTIVE_COMPILATION_CONDITIONS=NO_ICLOUD_SYNC`. CloudKit crashes the app otherwise.
+
+## Intended differences from the baseline
+
+The equivalence check above was run before the later bug fixes. Results now differ from the baseline on purpose in these cases:
+
+- Recomputed net jerk leaves out vertical motion when bumps are suppressed, as live recording does, so some scores rise after a recompute.
+- All-time score, peak g, RMS, and jerk averages leave out auto-generated connecting drives.
+- Split halves and merged drives keep their drive mode, and merging with a drive that has no raw samples keeps its events.
+- Drives recovered after a crash have stopped time and moving speed.

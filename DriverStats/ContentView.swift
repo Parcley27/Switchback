@@ -60,7 +60,10 @@ struct ContentView: View {
             recorder.recoverDrafts(context: modelContext)
         }
         .syncingGPS(motion: motion, location: location)
-        .task { await library.reload() }
+        .task {
+            await library.reload()
+            library.resumeRecompute()
+        }
     }
 }
 

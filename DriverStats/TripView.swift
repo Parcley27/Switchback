@@ -76,8 +76,7 @@ struct TripView: View {
                     .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
                     .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                         Button(role: .destructive) {
-                            library.session(drive.id, in: modelContext)?.trip = nil
-                            try? modelContext.save()
+                            library.edit(drive.id, in: modelContext) { $0.trip = nil }
                         } label: {
                             Label("Remove", systemImage: "minus.circle")
                         }
@@ -181,7 +180,6 @@ struct TripView: View {
             try? modelContext.save()
             if geoLabels {
                 await geocodeConnector(connector, start: startCoord, end: endCoord)
-                try? modelContext.save()
             }
         } catch {
             gapFillError = "Couldn't get directions: \(error.localizedDescription)"
@@ -195,26 +193,10 @@ struct TripView: View {
                                   start: CLLocationCoordinate2D,
                                   end: CLLocationCoordinate2D) async {
         let namedLocs = (try? modelContext.fetch(FetchDescriptor<NamedLocation>())) ?? []
-        if let named = namedLocs.name(for: start) {
-            session.startPlaceName = named
-        } else {
-            session.startPlaceName = await reverseGeocode(start)
-        }
-        if let named = namedLocs.name(for: end) {
-            session.endPlaceName = named
-        } else {
-            session.endPlaceName = await reverseGeocode(end)
-        }
-    }
-
-    private func reverseGeocode(_ coordinate: CLLocationCoordinate2D) async -> String? {
-        let location = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
-        guard let request = MKReverseGeocodingRequest(location: location) else { return nil }
-        return await withCheckedContinuation { continuation in
-            request.getMapItems { items, _ in
-                continuation.resume(returning: items?.first?.addressRepresentations?.cityName)
-            }
-        }
+        var from = namedLocs.name(for: start), to = namedLocs.name(for: end)
+        if from == nil { from = await cityName(at: start) }
+        if to == nil { to = await cityName(at: end) }
+        session.edit { $0.startPlaceName = from; $0.endPlaceName = to }
     }
 }
 

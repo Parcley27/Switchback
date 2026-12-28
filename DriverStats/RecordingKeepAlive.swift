@@ -16,6 +16,7 @@ final class RecordingKeepAlive {
     private let player = AVAudioPlayerNode()
     private var notificationObserver: NSObjectProtocol?
     private var isRunning = false
+    private var silence: AVAudioPCMBuffer?
 
     func start() {
         guard !isRunning else { return }
@@ -33,8 +34,8 @@ final class RecordingKeepAlive {
             let frameCount = AVAudioFrameCount(format.sampleRate * 0.1)
             let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount)!
             buffer.frameLength = frameCount  // channel data defaults to all zeros = silence
-            player.scheduleBuffer(buffer, at: nil, options: .loops)
-            player.play()
+            silence = buffer
+            loopSilence()
             isRunning = true
 
             notificationObserver = NotificationCenter.default.addObserver(
@@ -47,6 +48,12 @@ final class RecordingKeepAlive {
         } catch {
             // If audio session fails, the location background mode still keeps GPS alive.
         }
+    }
+
+    private func loopSilence() {
+        guard let silence else { return }
+        player.scheduleBuffer(silence, at: nil, options: .loops)
+        player.play()
     }
 
     func stop() {
@@ -65,6 +72,13 @@ final class RecordingKeepAlive {
               let type = AVAudioSession.InterruptionType(rawValue: typeValue),
               type == .ended else { return }
         try? AVAudioSession.sharedInstance().setActive(true)
-        if !player.isPlaying { player.play() }
+        // An interruption such as a phone call stops the engine, not just the player.
+        if !engine.isRunning {
+            player.stop()
+            guard (try? engine.start()) != nil else { return }
+            loopSilence()
+        } else if !player.isPlaying {
+            player.play()
+        }
     }
 }

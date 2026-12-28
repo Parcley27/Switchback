@@ -7,6 +7,7 @@
 
 import CoreLocation
 import Foundation
+import MapKit
 import SwiftData
 
 @Model
@@ -39,5 +40,17 @@ extension Sequence where Element == NamedLocation {
     /// Name of the most specific (smallest-radius) location containing the coordinate.
     func name(for coordinate: CLLocationCoordinate2D) -> String? {
         filter { $0.contains(coordinate) }.min { $0.radius < $1.radius }?.name
+    }
+}
+
+/// The city at a coordinate; nil when offline, rate limited, or unnamed.
+@MainActor
+func cityName(at coordinate: CLLocationCoordinate2D) async -> String? {
+    let location = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+    guard let request = MKReverseGeocodingRequest(location: location) else { return nil }
+    return await withCheckedContinuation { continuation in
+        request.getMapItems { items, _ in
+            continuation.resume(returning: items?.first?.addressRepresentations?.cityName)
+        }
     }
 }

@@ -121,7 +121,7 @@ struct NamedLocationsView: View {
         }
         .onDisappear {
             geocodeTask?.cancel()
-            propagateToAllSessions()
+            DriveWrites.exclusively(propagateToAllSessions)
         }
     }
 
@@ -140,36 +140,31 @@ struct NamedLocationsView: View {
         geocodeTask = Task {
             for (i, drive) in targets.enumerated() {
                 guard !Task.isCancelled else { break }
-                guard let session = library.session(drive.id, in: modelContext),
-                      let ends = library.endpoints(of: drive, in: modelContext) else { continue }
+                guard let ends = library.endpoints(of: drive, in: modelContext) else { continue }
 
                 let startCoord = ends.start
                 let endCoord   = ends.end
                 let currentLocations = locations  // capture current named locations
 
                 // Named location takes priority over geocoding
-                if forceAll || session.startPlaceName == nil {
-                    if let named = currentLocations.name(for: startCoord) {
-                        session.startPlaceName = named
-                    } else {
-                        session.startPlaceName = await reverseGeocode(startCoord)
-                        // Throttle to respect geocoding rate limits
-                        try? await Task.sleep(for: .milliseconds(350))
-                    }
+                var start: String? = nil, end: String? = nil
+                if forceAll || drive.startPlaceName == nil {
+                    start = currentLocations.name(for: startCoord)
+                    if start == nil { start = await throttledCityName(at: startCoord) }
                 }
-
                 guard !Task.isCancelled else { break }
-
-                if forceAll || session.endPlaceName == nil {
-                    if let named = currentLocations.name(for: endCoord) {
-                        session.endPlaceName = named
-                    } else {
-                        session.endPlaceName = await reverseGeocode(endCoord)
-                        try? await Task.sleep(for: .milliseconds(350))
-                    }
+                if forceAll || drive.endPlaceName == nil {
+                    end = currentLocations.name(for: endCoord)
+                    if end == nil { end = await throttledCityName(at: endCoord) }
                 }
 
-                try? modelContext.save()
+                // A failed lookup (offline, rate limited) keeps the name the drive already has.
+                if start != nil || end != nil {
+                    library.edit(drive.id, in: modelContext) {
+                        if let start { $0.startPlaceName = start }
+                        if let end { $0.endPlaceName = end }
+                    }
+                }
                 geocodeProgress = (done: i + 1, total: targets.count)
             }
 
@@ -178,14 +173,10 @@ struct NamedLocationsView: View {
         }
     }
 
-    private func reverseGeocode(_ coordinate: CLLocationCoordinate2D) async -> String? {
-        let location = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
-        guard let request = MKReverseGeocodingRequest(location: location) else { return nil }
-        return await withCheckedContinuation { continuation in
-            request.getMapItems { items, _ in
-                continuation.resume(returning: items?.first?.addressRepresentations?.cityName)
-            }
-        }
+    private func throttledCityName(at coordinate: CLLocationCoordinate2D) async -> String? {
+        let name = await cityName(at: coordinate)
+        try? await Task.sleep(for: .milliseconds(350))  // the geocoder is rate limited
+        return name
     }
 
     // MARK: - History propagation
@@ -374,6 +365,7 @@ struct NamedLocationFormView: View {
 
     private func save() {
         guard hasCoordinate else { return }
+        commitRadiusText()  // the number pad has no Return key
         let trimmed = name.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return }
 
@@ -383,7 +375,8 @@ struct NamedLocationFormView: View {
             loc.longitude = coordinate.longitude
             loc.radius = radius
         } else {
-            modelContext.insert(NamedLocation(
+            // Always the real store, even when opened from a test drive.
+            library.container.mainContext.insert(NamedLocation(
                 name: trimmed,
                 latitude: coordinate.latitude,
                 longitude: coordinate.longitude,

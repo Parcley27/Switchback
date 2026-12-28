@@ -145,11 +145,20 @@ actor DriveIndex {
             let drives = ids.compactMap {
                 psc.managedObjectID(forURIRepresentation: URL(string: "x-coredata://\(storeID)/DriveSession/p\($0.key)")!)
             }
-            return try newestRecordings(["drive", "key", "revision", "packedRoute"], where: NSPredicate(format: "drive IN %@", drives))
-                .compactMapValues { row in
+            var out = try newestRecordings(["drive", "key", "revision", "routePointCount", "packedRoute"], where: NSPredicate(format: "drive IN %@", drives))
+                .compactMapValues { row -> [CLLocationCoordinate2D]? in
                     guard let route = TrackCodec.route(row["packedRoute"] as? Data), route.isLine else { return nil }
                     return route.decimated(maxPoints: maxPoints)
                 }
+            // Drives waiting for their upgrade have only the outline an earlier version stored.
+            if out.count < drives.count {
+                let waiting = NSPredicate(format: "SELF IN %@ AND recordings.@count == 0", drives)
+                for row in try rows("DriveSession", ["thumbnailPolyline"], where: waiting) {
+                    let outline = DriveSession.decodePolyline(row["thumbnailPolyline"] as? Data)
+                    if outline.count >= 2 { out[row.id("rowID")!] = outline }
+                }
+            }
+            return out
         }
     }
 
@@ -178,7 +187,8 @@ actor DriveIndex {
         for row in try rows("DriveRecording", columns, where: predicate) {
             guard let drive = row.id("drive") else { continue }
             if let old = out[drive] {
-                let a = (old.int("revision"), row["key"] as? String ?? ""), b = (row.int("revision"), old["key"] as? String ?? "")
+                let a = (min(1, old.int("routePointCount")), old.int("revision"), row["key"] as? String ?? "")
+                let b = (min(1, row.int("routePointCount")), row.int("revision"), old["key"] as? String ?? "")
                 if !(a < b) { continue }
             }
             out[drive] = row

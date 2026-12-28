@@ -8,7 +8,7 @@
 import Foundation
 
 /// The user's detection settings, captured once so work can run off the main thread.
-nonisolated struct AnalysisSettings: Sendable {
+nonisolated struct AnalysisSettings: Equatable, Sendable {
     var hardThreshold = 0.3
     var surfaceThreshold = 0.4
     var autoSmooth = true
@@ -71,7 +71,7 @@ nonisolated struct AccelerationSummary: Equatable, Sendable {
                 let se = abs(Double(vert[i])) > cfg.surfaceThreshold; if se && !inSE { surface += 1 };     inSE = se
 
                 if i > 0 {
-                    let jF = (sv.x - prev.x)/dt, jL = (sv.y - prev.y)/dt, jV = (sv.z - prev.z)/dt
+                    let jF = (sv.x - prev.x)/dt, jL = (sv.y - prev.y)/dt, jV = cfg.suppressVertical ? 0 : (sv.z - prev.z)/dt
                     jerkForward = max(jerkForward, jF); jerkBraking = min(jerkBraking, jF)
                     jerkRight = max(jerkRight, jL); jerkLeft = min(jerkLeft, jL)
                     jerkNet = max(jerkNet, (jF*jF + jL*jL + jV*jV).squareRoot())

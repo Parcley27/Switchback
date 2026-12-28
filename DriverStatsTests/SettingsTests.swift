@@ -35,9 +35,7 @@ extension SwitchbackTests {
             for _ in 0..<60 where remaining == 60 { try await Task.sleep(for: .milliseconds(250)); remaining = try await left() }
             #expect(remaining < 60, "the recompute never started")
             while remaining != previous { previous = remaining; try await Task.sleep(for: .seconds(2)); remaining = try await left() }
-            withKnownIssue("The task clears the value it is keyed on, which cancels it after the first few drives") {
-                #expect(remaining == 0, "\(remaining) of 60 drives kept the old threshold")
-            }
+            #expect(remaining == 0, "\(remaining) of 60 drives kept the old threshold")
         }
     }
 }

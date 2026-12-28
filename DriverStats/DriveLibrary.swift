@@ -90,28 +90,41 @@ final class DriveLibrary {
         upgradeIfNeeded()
     }
 
-    private struct Derived: Sendable { let drives: [DriveSummary]; let stats: CachedStats; let text: SearchText; let trips: [RowID: [DriveSummary]] }
+    private nonisolated struct Derived: Sendable {
+        let drives: [DriveSummary]
+        let stats: CachedStats
+        let text: SearchText
+        let trips: [RowID: [DriveSummary]]
+
+        init(_ drives: [DriveSummary], reusing old: SearchText) {
+            self.drives = drives
+            stats = CachedStats.build(from: drives.filter { !$0.isDraft })
+            text = SearchText(drives, reusing: old)
+            trips = DriveLibrary.byTrip(drives)
+        }
+    }
+
+    private func show(_ derived: Derived) {
+        drives = derived.drives
+        searchText = derived.text
+        tripDrives = derived.trips
+        revision += 1
+        if derived.stats != stats {
+            stats = derived.stats
+            Task.detached(priority: .utility) { StatsCache.save(derived.stats) }
+        }
+    }
 
     private func publish(_ real: [DriveSummary], _ test: [DriveSummary], ifStill startRevision: Int) async {
         let old = drives
         let derived = await Task.detached(priority: .userInitiated) { [searchText, isLoaded] () -> Derived? in
             let loaded = test.isEmpty ? real : Self.combined(real, test)
             if isLoaded && loaded == old { return nil }
-            return Derived(drives: loaded, stats: CachedStats.build(from: loaded.filter { !$0.isDraft }),
-                           text: SearchText(loaded, reusing: searchText), trips: Self.byTrip(loaded))
+            return Derived(loaded, reusing: searchText)
         }.value
         // The list changed while this was loading (a delete, or another reload): it may be out of date.
         guard revision == startRevision else { setNeedsReload(); return }
-        if let derived {
-            drives = derived.drives
-            searchText = derived.text
-            tripDrives = derived.trips
-            revision += 1
-            if derived.stats != stats {
-                stats = derived.stats
-                Task.detached(priority: .utility) { StatsCache.save(derived.stats) }
-            }
-        }
+        if let derived { show(derived) }
         isLoaded = true
     }
 
@@ -142,6 +155,39 @@ final class DriveLibrary {
             await forEachStore { await $0.upgrade($1, surfaceThreshold: threshold) }
             upgradeTask = nil
         }
+    }
+
+    // MARK: Recompute
+
+    enum RecomputeState { case idle, waiting, running }
+    private(set) var recomputeState = RecomputeState.idle
+    @ObservationIgnored private var recomputeTask: Task<Void, Never>?
+    private static let recomputeKey = "ds.recomputePending"
+
+    /// Re-derives every drive's stats after a detection setting changes, once the changes pause.
+    /// Owned here so it finishes even if Settings is closed, and resumes if the app was.
+    func recomputeAll(_ settings: AnalysisSettings, after delay: Duration = .seconds(1.5)) {
+        UserDefaults.standard.set(true, forKey: Self.recomputeKey)
+        let previous = recomputeTask
+        previous?.cancel()
+        recomputeState = .waiting
+        recomputeTask = Task {
+            await previous?.value
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            recomputeState = .running
+            // A drive still being recorded is skipped: its stats are written when it is finished.
+            await forEachStore { await $0.recompute($1.filter { !$0.isDraft }, settings) }
+            guard !Task.isCancelled else { return }  // a newer change has taken over
+            await reload()
+            UserDefaults.standard.removeObject(forKey: Self.recomputeKey)
+            recomputeState = .idle
+        }
+    }
+
+    func resumeRecompute() {
+        guard recomputeState == .idle, UserDefaults.standard.bool(forKey: Self.recomputeKey) else { return }
+        recomputeAll(.stored(), after: .zero)
     }
 
     /// Runs library-wide work on each store in use, with the listed drives that belong to it.
@@ -186,6 +232,11 @@ final class DriveLibrary {
         id.isTest ? testStore?.container.mainContext ?? context : context
     }
 
+    /// Changes and saves one drive.
+    func edit(_ id: RowID, in context: ModelContext, _ change: (DriveSession) -> Void) {
+        session(id, in: context)?.edit(change)
+    }
+
     /// Saves edits made through `session(_:in:)`, whichever store they were in.
     func save(_ context: ModelContext) {
         try? context.save()
@@ -208,14 +259,15 @@ final class DriveLibrary {
         return (start, end)
     }
 
-    /// Removes drives from the list right away, then from the store.
+    /// Removes drives from the list right away, then from the store. A drive that is still being
+    /// recorded stays.
     func delete(_ ids: Set<RowID>, in context: ModelContext) {
-        for id in ids { session(id, in: context).map(self.context(for: id, default: context).delete) }
-        drives.removeAll { ids.contains($0.id) }
-        searchText = SearchText(drives, reusing: searchText)
-        tripDrives = Self.byTrip(drives)
-        revision += 1
-        save(context)
+        let gone = Set(drives.filter { ids.contains($0.id) && !$0.isDraft }.map(\.id))
+        DriveWrites.exclusively {
+            for id in gone { session(id, in: context).map(self.context(for: id, default: context).delete) }
+            save(context)
+        }
+        show(Derived(drives.filter { !gone.contains($0.id) }, reusing: searchText))
         setNeedsReload()
     }
 }

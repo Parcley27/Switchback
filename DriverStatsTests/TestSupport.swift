@@ -22,7 +22,7 @@ enum SwitchbackTests {}
 struct AppStateRestoring: SuiteTrait, TestScoping {
     private static let keys = [
         "ds.showTestDrives", "ds.deviceID", "ds.hardThreshold", "ds.surfaceThreshold", "ds.autoSmooth",
-        "ds.autoSmoothWindow", "ds.suppressVertical", "ds.storeRawData",
+        "ds.autoSmoothWindow", "ds.suppressVertical", "ds.storeRawData", "ds.recomputePending",
     ]
     private static let statsFile = URL.applicationSupportDirectory.appending(path: "aggregateStats.json")
 

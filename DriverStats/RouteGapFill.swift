@@ -39,9 +39,9 @@ func roadRoute(
 // Scans consecutive pairs in the session's route arrays. Where two adjacent points are
 // more than gapFillThresholdM apart, a road route is requested and its intermediate
 // coordinates are spliced in. Speed and altitude are linearly interpolated across the gap.
-// Saves the context if any gaps were filled.
+// Saves the drive if any gaps were filled.
 @MainActor
-func fillRouteGaps(session: DriveSession, context: ModelContext) async {
+func fillRouteGaps(session: DriveSession) async {
     let route = session.route
     let lats = route.lats, lons = route.lons, speeds = route.speeds, alts = route.alts
     guard route.isLine else { return }
@@ -95,6 +95,6 @@ func fillRouteGaps(session: DriveSession, context: ModelContext) async {
     }
 
     guard anyFilled else { return }
-    session.route = RouteSamples(lats: newLats, lons: newLons, speeds: newSpeeds, alts: newAlts)
-    try? context.save()
+    let filled = RouteSamples(lats: newLats, lons: newLons, speeds: newSpeeds, alts: newAlts)
+    session.edit { $0.route = filled; $0.refreshThumbnail() }
 }
