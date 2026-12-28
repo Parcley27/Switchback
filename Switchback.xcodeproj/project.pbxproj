@@ -38,6 +38,7 @@
 		6E6F9C072FD68A7200A94BEE /* SwitchbackUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = SwitchbackUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		6E6F9C202FD6992500A94BEE /* DrivingStats-Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = "DrivingStats-Info.plist"; sourceTree = "<group>"; };
 		BE6B36732FF09314000D64A1 /* Switchback Icon.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = "Switchback Icon.icon"; sourceTree = "<group>"; };
+		BEB570D930E254EB00B9046F /* Switchback.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Switchback.entitlements; sourceTree = "<group>"; };
 		BEEA5D912FEF767A00EDC9BB /* .gitignore */ = {isa = PBXFileReference; lastKnownFileType = text; path = .gitignore; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -87,6 +88,7 @@
 		6E6F9BE52FD68A7100A94BEE = {
 			isa = PBXGroup;
 			children = (
+				BEB570D930E254EB00B9046F /* Switchback.entitlements */,
 				6E6F9C202FD6992500A94BEE /* DrivingStats-Info.plist */,
 				6E6F9BF02FD68A7100A94BEE /* DriverStats */,
 				6E6F9C002FD68A7200A94BEE /* DriverStatsTests */,
@@ -419,6 +421,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = "Switchback Icon";
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;
+				CODE_SIGN_ENTITLEMENTS = Switchback.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = 7WCH78FX92;
@@ -458,6 +461,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = "Switchback Icon";
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;
+				CODE_SIGN_ENTITLEMENTS = Switchback.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = 7WCH78FX92;

@@ -113,6 +113,11 @@ final class DriveSession {
 
     // MARK: Draft flag — true while a recording is in progress; cleared on finalize/recovery
     var isDraft: Bool = false
+    // Which install is recording this draft, and when it last snapshotted. Drafts sync to the
+    // user's other devices, so crash recovery must only finalize its own drafts (or ones whose
+    // recorder has clearly gone away) — never a drive still in progress on another phone.
+    var draftDeviceID: String? = nil
+    var draftUpdatedAt: Date? = nil
 
     // MARK: Migration flags
     // arraysMigrated: V2 migration marker (no longer relied upon — re-assigning in place
@@ -122,6 +127,12 @@ final class DriveSession {
     //   and must be rebuilt via BlobMigration before @Query can safely load this session.
     //   Set true only when a session is written fresh (new insert) with external storage.
     var arraysExternalized: Bool = false
+
+    // surfaceEventsVersion: bumped to SurfaceEventsMigrationActor.currentVersion once this
+    // session's peak-event arrays reflect the latest surface-event detection pass. Lets the
+    // migration resume per-session across launches instead of restarting from session 0 every
+    // time the app is killed mid-pass.
+    var surfaceEventsVersion: Int = 0
 
     // MARK: Compact thumbnail polyline
     // Pre-decimated Float32 lat/lon pairs (~400 B), stored inline in SQLite so

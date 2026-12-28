@@ -9,7 +9,7 @@ import SwiftData
 import SwiftUI
 
 struct SettingsView: View {
-    @ObservedObject var motion: MotionManager
+    @Bindable var motion: MotionManager
     @Environment(\.modelContext) private var modelContext
     @AppStorage("ds.autoPause") private var autoPause: Bool = true
     @AppStorage("ds.backgroundRecording") private var backgroundRecording: Bool = false

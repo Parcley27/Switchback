@@ -47,7 +47,6 @@ struct HistoryView: View {
     }
     @Environment(\.modelContext) private var modelContext
     @Environment(MigrationState.self) private var migration
-    @State private var showingMapsView = false
     @State private var editMode: EditMode = .inactive
     @State private var selection: Set<PersistentIdentifier> = []
     @State private var showMergeConfirmation = false
@@ -66,7 +65,6 @@ struct HistoryView: View {
     @State private var customEndDate: Date = Date()
 
     @AppStorage("ds.mergeWindowMinutes") private var mergeWindowMinutes: Double = 15
-    @AppStorage("ds.surfaceEventsMigrated") private var surfaceEventsMigrated = false
 
     var body: some View {
         HistoryListContent(
@@ -100,14 +98,6 @@ struct HistoryView: View {
         .navigationTitle("History")
         .searchable(text: $searchText, prompt: "Search drives…")
         .toolbar {
-            ToolbarItem(placement: .navigationBarLeading) {
-                Button {
-                    showingMapsView = true
-                } label: {
-                    Image(systemName: "map")
-                }
-                .disabled(sessions.isEmpty)
-            }
             ToolbarItemGroup(placement: .navigationBarTrailing) {
                 if editMode == .active {
                     if mergeCandidate != nil {
@@ -165,28 +155,6 @@ struct HistoryView: View {
                 useCustomRange = true
                 activeTimeFilter = nil
             }
-        }
-        .fullScreenCover(isPresented: $showingMapsView) {
-            NavigationStack {
-                HistoryMapsView(sessions: sessions)
-            }
-        }
-        .task {
-            guard !surfaceEventsMigrated else { return }
-            let threshold = (UserDefaults.standard.object(forKey: "ds.surfaceThreshold") as? Double) ?? 0.4
-            let container = modelContext.container
-            // Process one session at a time so only one session's rawVert array is in
-            // memory at a time; loading all sessions at once caused OOM with many drives.
-            do {
-                let total = try await SurfaceEventsMigrationActor(modelContainer: container).sessionCount()
-                for offset in 0..<total {
-                    _ = try await SurfaceEventsMigrationActor(modelContainer: container)
-                        .migrateOne(at: offset, threshold: threshold)
-                }
-            } catch {
-                print("[SurfaceMigration] error: \(error)")
-            }
-            surfaceEventsMigrated = true
         }
     }
 
@@ -541,7 +509,6 @@ private struct HistoryStatsHeader: View, Equatable {
     @State private var weeklyTrend: [DriveSession] = []
 
     static func == (lhs: HistoryStatsHeader, rhs: HistoryStatsHeader) -> Bool {
-        print("[Diag][Equatable] called — lhs=\(lhs.sessions.count) rhs=\(rhs.sessions.count)")
         guard lhs.sessions.count == rhs.sessions.count else { return false }
         return zip(lhs.sessions, rhs.sessions).allSatisfy { $0 === $1 }
     }
@@ -550,7 +517,7 @@ private struct HistoryStatsHeader: View, Equatable {
 
     var body: some View {
         VStack(spacing: 18) {
-            NavigationLink(destination: HistoryStatsView(sessions: sessions)) {
+            NavigationLink(destination: HistoryStatsView()) {
                 HStack {
                     Text("Full statistics")
                         .font(.footnote).fontWeight(.medium)
@@ -893,42 +860,3 @@ private struct DriveModeCircle: View {
     }
 }
 
-// MARK: - Combined map view (All Drives / Road Surface toggle)
-
-private struct HistoryMapsView: View {
-    let sessions: [DriveSession]
-    @Environment(\.dismiss) private var dismiss
-
-    enum MapMode: String, CaseIterable {
-        case drives  = "Drives"
-        case surface = "Surface"
-    }
-
-    @State private var mode: MapMode = .drives
-
-    var body: some View {
-        Group {
-            if mode == .drives {
-                AllDrivesMapView(sessions: sessions)
-            } else {
-                SurfaceMapView(sessions: sessions)
-            }
-        }
-        .ignoresSafeArea(edges: .bottom)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .principal) {
-                Picker("Map mode", selection: $mode) {
-                    ForEach(MapMode.allCases, id: \.self) { m in
-                        Text(m.rawValue).tag(m)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 160)
-            }
-            ToolbarItem(placement: .navigationBarTrailing) {
-                Button("Done") { dismiss() }
-            }
-        }
-    }
-}

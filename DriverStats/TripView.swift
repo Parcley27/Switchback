@@ -29,9 +29,9 @@ struct TripView: View {
     var body: some View {
         List {
             // Map section
-            if !trip.sessions.isEmpty {
+            if !trip.sessionList.isEmpty {
                 Section {
-                    AllDrivesMapView(sessions: trip.sessions)
+                    AllDrivesMapView(snapshots: trip.sessionList.compactMap(DriveMapSnapshot.init(session:)))
                         .frame(height: 200)
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .listRowInsets(EdgeInsets())
@@ -139,7 +139,7 @@ struct TripView: View {
         } message: {
             if let err = gapFillError { Text(err) }
         }
-        .task(id: trip.sessions.count) {
+        .task(id: trip.sessionList.count) {
             gaps = trip.sessionGaps()
         }
     }

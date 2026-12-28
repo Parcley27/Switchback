@@ -6,7 +6,6 @@
 //
 
 import CoreLocation
-import Combine
 import Foundation
 
 struct RoutePoint {
@@ -16,21 +15,22 @@ struct RoutePoint {
 }
 
 @MainActor
-class LocationManager: NSObject, ObservableObject {
+@Observable
+final class LocationManager: NSObject {
 
     private let manager = CLLocationManager()
 
-    @Published private(set) var authorizationStatus: CLAuthorizationStatus = .notDetermined
+    private(set) var authorizationStatus: CLAuthorizationStatus = .notDetermined
     private(set) var trackPoints: [RoutePoint] = []
     /// m/s, negative means no valid fix
-    @Published private(set) var speed: Double = -1
+    private(set) var speed: Double = -1
     /// Degrees clockwise from true north, negative means no valid fix
-    @Published private(set) var course: Double = -1
+    private(set) var course: Double = -1
     /// Meters, negative means no valid fix
-    @Published private(set) var horizontalAccuracy: Double = -1
-    @Published private(set) var coordinate: CLLocationCoordinate2D = CLLocationCoordinate2D()
-    @Published private(set) var altitudeM: Double = 0
-    @Published private(set) var lastUpdate: Date?
+    private(set) var horizontalAccuracy: Double = -1
+    private(set) var coordinate: CLLocationCoordinate2D = CLLocationCoordinate2D()
+    private(set) var altitudeM: Double = 0
+    private(set) var lastUpdate: Date?
 
     // MARK: - Lap tracking
 

@@ -9,8 +9,8 @@ import Charts
 import SwiftUI
 
 struct SensorsView: View {
-    @ObservedObject var motion: MotionManager
-    @ObservedObject var location: LocationManager
+    let motion: MotionManager
+    let location: LocationManager
     @AppStorage("ds.feltDirection") private var feltDirection = false
 
     var body: some View {

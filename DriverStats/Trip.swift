@@ -12,20 +12,24 @@ final class Trip {
     var name: String = "Trip"
     var createdDate: Date = Date()
 
+    // Optional because CloudKit sync requires every relationship to be optional.
+    // Read through `sessionList` instead of unwrapping at each call site.
     @Relationship(deleteRule: .nullify, inverse: \DriveSession.trip)
-    var sessions: [DriveSession] = []
+    var sessions: [DriveSession]? = []
 
     init(name: String = "Trip") {
         self.name = name
         self.createdDate = Date()
     }
 
+    var sessionList: [DriveSession] { sessions ?? [] }
+
     var orderedSessions: [DriveSession] {
-        sessions.sorted { $0.startDate < $1.startDate }
+        sessionList.sorted { $0.startDate < $1.startDate }
     }
 
     var totalDistanceM: Double {
-        sessions.reduce(0) { $0 + $1.totalDistanceM }
+        sessionList.reduce(0) { $0 + $1.totalDistanceM }
     }
 
     // Wall-clock span from first session start to last session end
@@ -37,11 +41,11 @@ final class Trip {
 
     // Sum of actual recorded driving time across all sessions
     var totalDrivingSeconds: Double {
-        sessions.reduce(0) { $0 + $1.durationSeconds }
+        sessionList.reduce(0) { $0 + $1.durationSeconds }
     }
 
     var totalStops: Int {
-        sessions.reduce(0) { $0 + $1.stopCount }
+        sessionList.reduce(0) { $0 + $1.stopCount }
     }
 
     var startDate: Date? { orderedSessions.first?.startDate }
@@ -51,11 +55,11 @@ final class Trip {
         return last.startDate.addingTimeInterval(last.durationSeconds)
     }
 
-    var driveCount: Int { sessions.count }
+    var driveCount: Int { sessionList.count }
 
     // Real drives (excludes auto-generated connectors) for stats purposes
     var scoredSessions: [DriveSession] {
-        sessions.filter { $0.driveMode.receivesScore }
+        sessionList.filter { $0.driveMode.receivesScore }
     }
 
     var avgSmoothnessScore: Double {

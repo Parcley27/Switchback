@@ -280,8 +280,8 @@ struct TripThumbnailView: View {
     @State private var image: UIImage? = nil
 
     private var cacheKey: String {
-        let maxTs = trip.sessions.map { Int($0.startDate.timeIntervalSinceReferenceDate) }.max() ?? 0
-        let sig = "\(trip.sessions.count):\(maxTs)"
+        let maxTs = trip.sessionList.map { Int($0.startDate.timeIntervalSinceReferenceDate) }.max() ?? 0
+        let sig = "\(trip.sessionList.count):\(maxTs)"
         let cs = colorScheme == .dark ? "dk" : "lt"
         return "trip-\(trip.persistentModelID.hashValue)-[\(sig)]-\(Int(size.width))x\(Int(size.height))-\(cs)"
     }
@@ -296,14 +296,14 @@ struct TripThumbnailView: View {
             } else {
                 Color(.tertiarySystemFill)
                     .overlay {
-                        if !trip.sessions.isEmpty {
+                        if !trip.sessionList.isEmpty {
                             ProgressView().scaleEffect(0.7)
                         }
                     }
             }
         }
         .task(id: cacheKey) {
-            guard !trip.sessions.isEmpty else { return }
+            guard !trip.sessionList.isEmpty else { return }
             let key = cacheKey  // capture once before any await
             if let cached = RouteSnapshotCache.shared.image(for: key) {
                 image = cached; return

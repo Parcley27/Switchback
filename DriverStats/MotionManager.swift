@@ -5,15 +5,20 @@
 //  Created by Pierce Oxley on 7/6/26.
 //
 
-import Combine
 import CoreLocation
 import CoreMotion
 import Foundation
 
+// Motion updates arrive at 50 Hz and are written to this model on the main actor. @Observable's
+// per-property tracking means only views that actually read a given property (SensorsView,
+// TrackingView) re-render on that write — unlike the previous ObservableObject/@Published form,
+// where every write broadcast through objectWillChange and re-rendered every observer, including
+// ContentView's root TabView which never reads motion state at all.
 @MainActor
-class MotionManager: ObservableObject {
+@Observable
+final class MotionManager {
 
-    enum HeadingStatus {
+    enum HeadingStatus: Equatable {
         case noFix
         case gpsFix(course: Double, speedMps: Double, accuracyM: Double)
         case propagated(baseCourse: Double, currentCourse: Double, ageSeconds: Double)
@@ -31,31 +36,39 @@ class MotionManager: ObservableObject {
     private let motion = CMMotionManager()
     private let updateQueue = OperationQueue()
 
-    @Published private(set) var isAvailable: Bool = false
-    @Published private(set) var currentAcceleration: AccelerationComponents?
+    private(set) var isAvailable: Bool = false
+    private(set) var currentAcceleration: AccelerationComponents?
     /// Slow-refresh copy of currentAcceleration for display (~2 Hz)
-    @Published private(set) var displayAcceleration: AccelerationComponents?
-    @Published private(set) var headingStatus: HeadingStatus = .noFix
-    @Published private(set) var currentGravity: CMAcceleration?
-    @Published private(set) var isStable: Bool = false
-    @Published private(set) var recentSamples: [AccelerationSample] = []
-    @Published private(set) var sessionStats: SessionStats?
-    @Published private(set) var isSessionActive: Bool = false
+    private(set) var displayAcceleration: AccelerationComponents?
+    private(set) var headingStatus: HeadingStatus = .noFix
+    private(set) var currentGravity: CMAcceleration?
+    private(set) var isStable: Bool = false
+    private(set) var recentSamples: [AccelerationSample] = []
+    private(set) var sessionStats: SessionStats?
+    private(set) var isSessionActive: Bool = false
 
     /// When true, vertical component is zeroed in stats so road surface events
     /// don't contaminate longitudinal/lateral/net stats. Surface events are still counted.
-    @Published var suppressVerticalEvents: Bool = true
+    var suppressVerticalEvents: Bool = true {
+        didSet { UserDefaults.standard.set(suppressVerticalEvents, forKey: "ds.suppressVertical") }
+    }
 
     /// When true, uses a rolling average to filter sensor spikes and road noise.
-    @Published var autoSmooth: Bool = true
+    var autoSmooth: Bool = true {
+        didSet { UserDefaults.standard.set(autoSmooth, forKey: "ds.autoSmooth") }
+    }
     /// Duration of the rolling average window when autoSmooth is on (seconds).
-    @Published var autoSmoothWindowSeconds: Double = 0.5
+    var autoSmoothWindowSeconds: Double = 0.5 {
+        didSet { UserDefaults.standard.set(autoSmoothWindowSeconds, forKey: "ds.autoSmoothWindow") }
+    }
     /// Threshold for hard acceleration / braking / cornering events (g).
-    @Published var hardThresholdG: Double = 0.3
+    var hardThresholdG: Double = 0.3 {
+        didSet { UserDefaults.standard.set(hardThresholdG, forKey: "ds.hardThreshold") }
+    }
     /// Threshold for road-surface (bump/pothole) events (g).
-    @Published var surfaceThresholdG: Double = 0.4
-
-    private var cancellables = Set<AnyCancellable>()
+    var surfaceThresholdG: Double = 0.4 {
+        didSet { UserDefaults.standard.set(surfaceThresholdG, forKey: "ds.surfaceThreshold") }
+    }
 
     /// Peak events recorded during the session, available after endSession()
     private(set) var peakEvents: [PeakEvent] = []
@@ -118,7 +131,6 @@ class MotionManager: ObservableObject {
         isAvailable = motion.isDeviceMotionAvailable
         startMotionUpdates()
         loadPersistedSettings()
-        persistSettingsOnChange()
     }
 
     private func loadPersistedSettings() {
@@ -128,15 +140,6 @@ class MotionManager: ObservableObject {
         if let v = ud.object(forKey: "ds.hardThreshold")         as? Double { hardThresholdG = v }
         if let v = ud.object(forKey: "ds.surfaceThreshold")      as? Double { surfaceThresholdG = v }
         if let v = ud.object(forKey: "ds.suppressVertical")      as? Bool   { suppressVerticalEvents = v }
-    }
-
-    private func persistSettingsOnChange() {
-        let ud = UserDefaults.standard
-        $autoSmooth           .dropFirst().sink { ud.set($0, forKey: "ds.autoSmooth") }           .store(in: &cancellables)
-        $autoSmoothWindowSeconds.dropFirst().sink { ud.set($0, forKey: "ds.autoSmoothWindow") }   .store(in: &cancellables)
-        $hardThresholdG       .dropFirst().sink { ud.set($0, forKey: "ds.hardThreshold") }        .store(in: &cancellables)
-        $surfaceThresholdG    .dropFirst().sink { ud.set($0, forKey: "ds.surfaceThreshold") }     .store(in: &cancellables)
-        $suppressVerticalEvents.dropFirst().sink { ud.set($0, forKey: "ds.suppressVertical") }    .store(in: &cancellables)
     }
 
     // MARK: - Session management

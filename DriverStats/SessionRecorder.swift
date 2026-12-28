@@ -23,6 +23,20 @@ final class SessionRecorder: ObservableObject {
 
     private static let snapshotIntervalSeconds: Double = 300
 
+    // A draft from another device is only treated as orphaned once it has gone this long without
+    // a snapshot. Far longer than the 5-min snapshot interval, so a phone that is just driving
+    // through a dead zone (snapshots saved locally but not yet synced) isn't mistaken for a crash.
+    private static let foreignDraftStaleSeconds: Double = 12 * 3600
+
+    // Stable per-install identifier used to tag drafts with the device recording them.
+    static let deviceID: String = {
+        let key = "ds.deviceID"
+        if let existing = UserDefaults.standard.string(forKey: key) { return existing }
+        let id = UUID().uuidString
+        UserDefaults.standard.set(id, forKey: key)
+        return id
+    }()
+
     // MARK: - Lifecycle
 
     // Call immediately after location.startTrack() / motion.startSession().
@@ -35,6 +49,8 @@ final class SessionRecorder: ObservableObject {
         let session = DriveSession()
         session.startDate = Date()
         session.isDraft = true
+        session.draftDeviceID = Self.deviceID
+        session.draftUpdatedAt = Date()
         context.insert(session)
         try? context.save()
         draft = session
@@ -90,7 +106,14 @@ final class SessionRecorder: ObservableObject {
         // on the isDraft column immediately after lightweight schema migration.
         let descriptor = FetchDescriptor<DriveSession>()
         guard let all = try? context.fetch(descriptor) else { return }
-        let orphans = all.filter { $0.isDraft }
+        let staleCutoff = Date().addingTimeInterval(-Self.foreignDraftStaleSeconds)
+        let orphans = all.filter { session in
+            guard session.isDraft else { return false }
+            if session.draftDeviceID == Self.deviceID { return true }
+            // Another device's draft (or a legacy draft with no stamp): only recover it if
+            // its recorder has stopped snapshotting, i.e. that app crashed mid-drive.
+            return (session.draftUpdatedAt ?? .distantPast) < staleCutoff
+        }
         guard !orphans.isEmpty else { return }
         for orphan in orphans {
             orphan.recompute(
@@ -142,6 +165,7 @@ final class SessionRecorder: ObservableObject {
         draft.rawVert       = mot.rawSessionVert
         draft.ggScatterLat  = mot.ggSamples.map(\.lat)
         draft.ggScatterFwd  = mot.ggSamples.map(\.fwd)
+        draft.draftUpdatedAt = Date()
 
         try? ctx.save()
     }

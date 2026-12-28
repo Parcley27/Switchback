@@ -127,6 +127,39 @@ actor ThumbnailBackfillActor {
     }
 }
 
+// MARK: - Indeterminate loading bar
+
+// SwiftUI's linear ProgressView with no value just renders a static empty track on iOS — there's
+// no built-in indeterminate animation for that style. Driven by TimelineView (a pure function of
+// wall-clock time) rather than a @State + withAnimation toggle: this phase is often near-instant,
+// and a state-transition animation reliably got caught frozen at its end position before it ever
+// had a chance to reverse. Time-driven motion shows movement from the very first frame instead.
+private struct IndeterminateLoadingBar: View {
+    var body: some View {
+        GeometryReader { geo in
+            TimelineView(.animation) { timeline in
+                let period = 1.1
+                let t = timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: period) / period
+                // Triangle wave 0→1→0 so the segment bounces back and forth continuously.
+                let bounce = t < 0.5 ? t * 2 : (1 - t) * 2
+                let segmentWidth = geo.size.width * 0.4
+                let travel = geo.size.width - segmentWidth
+
+                Capsule()
+                    .fill(Color(.systemGray5))
+                    .overlay(alignment: .leading) {
+                        Capsule()
+                            .fill(Color.accentColor)
+                            .frame(width: segmentWidth)
+                            .offset(x: travel * bounce)
+                    }
+            }
+        }
+        .frame(height: 6)
+        .clipShape(Capsule())
+    }
+}
+
 // MARK: - Map tab (backfill progress + all-drives overview)
 
 struct AllDrivesMapTabView: View {
@@ -143,7 +176,8 @@ struct AllDrivesMapTabView: View {
         Group {
             switch phase {
             case .checking:
-                ProgressView()
+                IndeterminateLoadingBar()
+                    .frame(maxWidth: 240)
             case .backfilling(let done, let total):
                 VStack(spacing: 12) {
                     ProgressView(value: Double(done), total: Double(max(total, 1)))
@@ -156,9 +190,7 @@ struct AllDrivesMapTabView: View {
                 AllDrivesMapView(snapshots: snapshots)
             }
         }
-        .ignoresSafeArea(edges: .bottom)
-        .navigationTitle("Map")
-        .navigationBarTitleDisplayMode(.inline)
+        .toolbarVisibility(.hidden, for: .navigationBar)
         .task { await loadIfNeeded() }
     }
 
@@ -188,11 +220,46 @@ struct AllDrivesMapTabView: View {
     }
 }
 
+// MARK: - Map display style
+
+enum MapDisplayStyle: String, CaseIterable, Identifiable {
+    case standard, hybrid, imagery
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .standard: return "Standard"
+        case .hybrid: return "Hybrid"
+        case .imagery: return "Satellite"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .standard: return "map"
+        case .hybrid: return "network"
+        case .imagery: return "globe.americas.fill"
+        }
+    }
+
+    // MapKit's public API has Standard/Hybrid/Imagery configurations (each with an optional
+    // .realistic 3D elevation style) but no literal spinning-globe projection toggle — this is
+    // as close as the framework gets to "change how the map looks."
+    var configuration: MKMapConfiguration {
+        switch self {
+        case .standard: return MKStandardMapConfiguration(elevationStyle: .realistic)
+        case .hybrid: return MKHybridMapConfiguration(elevationStyle: .realistic)
+        case .imagery: return MKImageryMapConfiguration()
+        }
+    }
+}
+
 // MARK: - All-drives map with legend
 
 struct AllDrivesMapView: View {
     let snapshots: [DriveMapSnapshot]
     @Environment(\.modelContext) private var modelContext
+    @State private var mapStyle: MapDisplayStyle = .standard
 
     // Unique drive modes present in the session list (excluding normal — shown via score)
     private var presentModes: [DriveMode] {
@@ -201,45 +268,65 @@ struct AllDrivesMapView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            AllDrivesMapRepresentable(snapshots: snapshots, container: modelContext.container)
+        ZStack(alignment: .top) {
+            AllDrivesMapRepresentable(snapshots: snapshots, container: modelContext.container, mapStyle: mapStyle)
+                .ignoresSafeArea()
 
-            // Legend card
-            VStack(alignment: .leading, spacing: 8) {
-                // Score gradient
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Smoothness Score")
-                        .font(.caption2).foregroundStyle(.secondary)
-                    HStack(spacing: 5) {
-                        Text("0").font(.system(size: 10, design: .monospaced)).foregroundStyle(.tertiary)
-                        LinearGradient(colors: [.red, .orange, .yellow, .green],
-                                       startPoint: .leading, endPoint: .trailing)
-                            .frame(height: 6).clipShape(Capsule())
-                        Text("100").font(.system(size: 10, design: .monospaced)).foregroundStyle(.tertiary)
+            // Legend + map-style switcher, pinned to the top and respecting the safe area (the
+            // map layer above ignores it so it renders full-bleed under the status bar/tab bar,
+            // but this overlay content shouldn't sit under either).
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 8) {
+                    // Score gradient
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Smoothness Score")
+                            .font(.caption2).foregroundStyle(.secondary)
+                        HStack(spacing: 5) {
+                            Text("0").font(.system(size: 10, design: .monospaced)).foregroundStyle(.tertiary)
+                            LinearGradient(colors: [.red, .orange, .yellow, .green],
+                                           startPoint: .leading, endPoint: .trailing)
+                                .frame(height: 6).clipShape(Capsule())
+                            Text("100").font(.system(size: 10, design: .monospaced)).foregroundStyle(.tertiary)
+                        }
                     }
-                }
 
-                // Mode swatches (only shown when non-normal drives are present)
-                if !presentModes.isEmpty {
-                    Divider()
-                    HStack(spacing: 10) {
-                        ForEach(presentModes, id: \.self) { mode in
-                            HStack(spacing: 4) {
-                                Capsule()
-                                    .fill(mode.color)
-                                    .frame(width: 16, height: 5)
-                                Text(mode.label)
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(.secondary)
+                    // Mode swatches (only shown when non-normal drives are present)
+                    if !presentModes.isEmpty {
+                        Divider()
+                        HStack(spacing: 10) {
+                            ForEach(presentModes, id: \.self) { mode in
+                                HStack(spacing: 4) {
+                                    Capsule()
+                                        .fill(mode.color)
+                                        .frame(width: 16, height: 5)
+                                    Text(mode.label)
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                         }
                     }
                 }
+                .padding(10)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                Spacer(minLength: 8)
+
+                Menu {
+                    Picker("Map Style", selection: $mapStyle) {
+                        ForEach(MapDisplayStyle.allCases) { style in
+                            Label(style.label, systemImage: style.symbol).tag(style)
+                        }
+                    }
+                } label: {
+                    Image(systemName: "square.3.layers.3d")
+                        .font(.system(size: 15, weight: .medium))
+                        .frame(width: 34, height: 34)
+                        .background(.regularMaterial, in: Circle())
+                }
             }
-            .padding(10)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .padding(.horizontal, 12)
-            .padding(.bottom, 14)
+            .padding(.top, 8)
         }
     }
 }
@@ -249,6 +336,7 @@ struct AllDrivesMapView: View {
 private struct AllDrivesMapRepresentable: UIViewRepresentable {
     let snapshots: [DriveMapSnapshot]
     let container: ModelContainer
+    let mapStyle: MapDisplayStyle
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -261,6 +349,7 @@ private struct AllDrivesMapRepresentable: UIViewRepresentable {
 
     func updateUIView(_ map: MKMapView, context: Context) {
         context.coordinator.update(map: map, snapshots: snapshots, container: container)
+        context.coordinator.updateMapStyle(map: map, style: mapStyle)
     }
 
     // MARK: - Coordinator
@@ -279,6 +368,14 @@ private struct AllDrivesMapRepresentable: UIViewRepresentable {
             DetailTier(spanThreshold: 0.08, maxPoints: 400),
             DetailTier(spanThreshold: 0.02, maxPoints: 1200),
         ]
+
+        private var lastMapStyle: MapDisplayStyle?
+
+        func updateMapStyle(map: MKMapView, style: MapDisplayStyle) {
+            guard style != lastMapStyle else { return }
+            lastMapStyle = style
+            map.preferredConfiguration = style.configuration
+        }
 
         private var snapshotIDs: Set<PersistentIdentifier> = []
         private var snapshotsByID: [PersistentIdentifier: DriveMapSnapshot] = [:]
@@ -378,9 +475,9 @@ private struct AllDrivesMapRepresentable: UIViewRepresentable {
             let renderer = MKPolylineRenderer(polyline: polyline)
             let snapshot = snapshotForPolyline[ObjectIdentifier(polyline)]
             if let snapshot = snapshot, snapshot.driveMode != .normal {
-                renderer.strokeColor = snapshot.driveMode.uiColor
+                renderer.strokeColor = snapshot.driveMode.uiColor.withAlphaComponent(0.8)
             } else {
-                renderer.strokeColor = scoreColor(snapshot?.smoothnessScore ?? 50)
+                renderer.strokeColor = scoreColor(snapshot?.smoothnessScore ?? 50).withAlphaComponent(0.66)
             }
             renderer.lineWidth = 8
             renderer.lineCap = .round

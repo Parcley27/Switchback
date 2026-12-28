@@ -165,27 +165,41 @@ actor BlobMigrationActor {
 
 // MARK: - Per-session surface-events migration actor
 
-/// Recomputes surface-event annotations one session at a time.
-/// Create a fresh instance per session to keep peak memory to ~one session.
+/// Recomputes surface-event annotations one session at a time, resumably.
+///
+/// Each session's `surfaceEventsVersion` records whether it reflects this pass. Filtering by
+/// that version (rather than walking `fetchOffset`, which re-scans everything before it on every
+/// call — O(n²) over the library) means a batch can stop after N sessions and pick up exactly
+/// where it left off on the next launch, instead of restarting from session 0. Create a fresh
+/// instance per session to keep peak memory to ~one session (this still faults in `rawVert` and
+/// the route/peak-event arrays, which is why callers must budget how many run per launch rather
+/// than draining the whole backlog in one loop).
 @ModelActor
 actor SurfaceEventsMigrationActor {
-    func sessionCount() throws -> Int {
-        try modelContext.fetchCount(FetchDescriptor<DriveSession>())
+    static let currentVersion = 1
+
+    func pendingCount() throws -> Int {
+        let version = Self.currentVersion
+        return try modelContext.fetchCount(
+            FetchDescriptor<DriveSession>(
+                predicate: #Predicate { $0.surfaceEventsVersion < version && !$0.isDraft }
+            )
+        )
     }
 
-    /// Recomputes surface events for the session at `offset` (sorted ascending by startDate).
-    /// Returns false when offset is beyond the last session.
-    func migrateOne(at offset: Int, threshold: Double) throws -> Bool {
+    /// Migrates one pending session. Returns false when none remain.
+    func migrateOne(threshold: Double) throws -> Bool {
+        let version = Self.currentVersion
         var desc = FetchDescriptor<DriveSession>(
-            sortBy: [SortDescriptor(\.startDate, order: .forward)]
+            predicate: #Predicate { $0.surfaceEventsVersion < version && !$0.isDraft }
         )
-        desc.fetchLimit  = 1
-        desc.fetchOffset = offset
+        desc.fetchLimit = 1
         guard let session = try modelContext.fetch(desc).first else { return false }
         if !session.rawVert.isEmpty {
             session.recomputeSurfaceEvents(threshold: threshold)
-            try modelContext.save()
         }
+        session.surfaceEventsVersion = version
+        try modelContext.save()
         return true
     }
 }

@@ -19,22 +19,30 @@ struct DriverStatsApp: App {
             NamedLocation.self,
             Trip.self,
         ])
-        let modelConfiguration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: false)
+        // Drives sync through the user's private iCloud database so a new phone or a reinstall
+        // gets the full history instead of an empty local store.
+        let syncedConfiguration = ModelConfiguration(
+            schema: schema,
+            isStoredInMemoryOnly: false,
+            cloudKitDatabase: .private("iCloud.dev.PierceOxley.Switchback")
+        )
 
         do {
-            return try ModelContainer(for: schema, configurations: [modelConfiguration])
+            return try ModelContainer(for: schema, configurations: [syncedConfiguration])
         } catch {
-            // Schema migration failure (e.g. after adding @Attribute(.externalStorage)).
-            // Delete the existing store and start fresh rather than crashing.
-            print("[Diag][Container] migration failed (\(error)) — destroying store and recreating")
-            let storeURL = modelConfiguration.url
-            try? FileManager.default.removeItem(at: storeURL)
-            try? FileManager.default.removeItem(at: storeURL.appendingPathExtension("shm"))
-            try? FileManager.default.removeItem(at: storeURL.appendingPathExtension("wal"))
+            // Never delete the store here: it may hold drives that exist nowhere else (they may not
+            // have uploaded to iCloud yet). Open the same file without sync instead, so the data
+            // stays visible and sync resumes on a later launch once the problem is fixed.
+            print("[Container] CloudKit-backed container failed (\(error)) — opening local store without sync")
+            let localConfiguration = ModelConfiguration(
+                schema: schema,
+                isStoredInMemoryOnly: false,
+                cloudKitDatabase: .none
+            )
             do {
-                return try ModelContainer(for: schema, configurations: [modelConfiguration])
+                return try ModelContainer(for: schema, configurations: [localConfiguration])
             } catch {
-                fatalError("Could not recreate ModelContainer after store reset: \(error)")
+                fatalError("Could not open ModelContainer: \(error)")
             }
         }
     }()

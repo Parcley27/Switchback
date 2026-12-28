@@ -9,8 +9,8 @@ import SwiftUI
 import UIKit
 
 struct TrackingView: View {
-    @ObservedObject var motion: MotionManager
-    @ObservedObject var location: LocationManager
+    let motion: MotionManager
+    let location: LocationManager
     @Binding var isTracking: Bool
 
     @AppStorage("ds.keepScreenOn") private var keepScreenOn: Bool = false

@@ -10,8 +10,8 @@ import SwiftData
 import SwiftUI
 
 struct ContentView: View {
-    @StateObject private var motion = MotionManager()
-    @StateObject private var location = LocationManager()
+    @State private var motion = MotionManager()
+    @State private var location = LocationManager()
     @StateObject private var recorder = SessionRecorder()
     @State private var isTracking = false
     @Environment(\.modelContext) private var modelContext
@@ -35,6 +35,12 @@ struct ContentView: View {
                 }
             }
 
+            Tab("Map", systemImage: "map") {
+                NavigationStack {
+                    AllDrivesMapTabView()
+                }
+            }
+
             Tab("History", systemImage: "clock.arrow.circlepath") {
                 NavigationStack {
                     HistoryView()
@@ -53,15 +59,39 @@ struct ContentView: View {
             location.requestPermissionAndStart()
             recorder.recoverDrafts(context: modelContext)
         }
-        .onChange(of: location.lastUpdate) { _, _ in
-            motion.updateFromGPS(
-                course: location.course,
-                speedMps: location.speed,
-                accuracyM: location.horizontalAccuracy,
-                coordinate: location.coordinate
-            )
+        .syncingGPS(motion: motion, location: location)
+        .task {
+            await runMigrationIfNeeded()
+            // Runs sequentially after blob migration, at default priority, in the SAME task —
+            // not a separate `.task(priority: .background)`. Background-QoS work gets starved
+            // by iOS whenever the user is actively touching the UI, so a detached background
+            // task could still be mid-batch (holding/creating a SwiftData transaction) minutes
+            // after launch. Any other actor that then touches the store concurrently (e.g. the
+            // History map's fetch) blocks waiting on it, which can't get scheduled either —
+            // a priority-inversion deadlock with no crash log, just a silent watchdog kill.
+            // Running it here instead means it's a small bounded batch (see
+            // SurfaceEventsMigrationActor) that finishes promptly, well before the user can
+            // navigate anywhere.
+            await runSurfaceEventsMigrationBatch()
         }
-        .task { await runMigrationIfNeeded() }
+    }
+
+    // Migrates a small, bounded batch of sessions per launch (see SurfaceEventsMigrationActor).
+    // Never loops over the whole library in one pass — that repeatedly faulted in every
+    // session's raw/route arrays in a single launch and was the root cause of the slow cold
+    // start this replaced.
+    private func runSurfaceEventsMigrationBatch() async {
+        let container = modelContext.container
+        let threshold = (UserDefaults.standard.object(forKey: "ds.surfaceThreshold") as? Double) ?? 0.4
+        let batchSize = 20
+        do {
+            for _ in 0..<batchSize {
+                let more = try await SurfaceEventsMigrationActor(modelContainer: container).migrateOne(threshold: threshold)
+                if !more { break }
+            }
+        } catch {
+            print("[SurfaceMigration] error: \(error)")
+        }
     }
 
     private func runMigrationIfNeeded() async {
@@ -73,7 +103,18 @@ struct ContentView: View {
             let counts = try await BlobMigrationActor(modelContainer: container).diagnosticCounts()
             print("[BlobMigration] launch diagnostic — non-draft sessions: \(counts.total), pending migration: \(counts.pending), draft-pending (benign): \(counts.draftPending)")
 
-            if counts.pending == 0 {
+            // Inline-blob sessions only exist on the install that recorded them before iCloud sync
+            // was enabled. Copies arriving through sync don't need rebuilding, and rebuilding them
+            // (delete + re-insert) on a second device would duplicate every drive. So ownership is
+            // decided once, on this install's first sync-enabled launch: only an install that
+            // already had pending sessions then runs the migration.
+            let ownerKey = "ds.ownsLegacyBlobSessions"
+            if UserDefaults.standard.object(forKey: ownerKey) == nil {
+                UserDefaults.standard.set(counts.pending > 0, forKey: ownerKey)
+            }
+            let ownsLegacySessions = UserDefaults.standard.bool(forKey: ownerKey)
+
+            if counts.pending == 0 || !ownsLegacySessions {
                 // All sessions already externalized. Set the flag if it somehow isn't set.
                 if !UserDefaults.standard.bool(forKey: "blobMigrationV3Complete") {
                     UserDefaults.standard.set(true, forKey: "blobMigrationV3Complete")
@@ -129,6 +170,32 @@ struct ContentView: View {
         }
 
         migration.isComplete = true
+    }
+}
+
+// Isolates the GPS→motion sync side effect so reading `location.lastUpdate` (~1 Hz) creates a
+// dependency on this small modifier only, not on ContentView's body — which owns the entire
+// TabView and would otherwise re-evaluate on every GPS fix.
+private struct GPSToMotionSyncModifier: ViewModifier {
+    let motion: MotionManager
+    let location: LocationManager
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: location.lastUpdate) { _, _ in
+                motion.updateFromGPS(
+                    course: location.course,
+                    speedMps: location.speed,
+                    accuracyM: location.horizontalAccuracy,
+                    coordinate: location.coordinate
+                )
+            }
+    }
+}
+
+private extension View {
+    func syncingGPS(motion: MotionManager, location: LocationManager) -> some View {
+        modifier(GPSToMotionSyncModifier(motion: motion, location: location))
     }
 }
 

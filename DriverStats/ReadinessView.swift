@@ -10,8 +10,8 @@ import SwiftData
 import SwiftUI
 
 struct ReadinessView: View {
-    @ObservedObject var motion: MotionManager
-    @ObservedObject var location: LocationManager
+    let motion: MotionManager
+    let location: LocationManager
     @Binding var isTracking: Bool
     @EnvironmentObject private var recorder: SessionRecorder
     @Environment(\.modelContext) private var modelContext

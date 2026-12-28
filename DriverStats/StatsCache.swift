@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import SwiftData
 
 // Lightweight Sendable snapshot of per-session data needed for aggregate stats.
 // Captured on the main actor then passed to a detached task for off-thread computation.
@@ -137,6 +138,23 @@ struct CachedStats: Codable {
             avgPeakJerk: n == 0 ? 0 : sessions.reduce(0.0) { $0 + $1.peakNetJerk } / Double(n),
             totalLapSplits: sessions.reduce(0) { $0 + $1.lapSplitCount }
         )
+    }
+}
+
+// Fetches all non-draft sessions in a background context and extracts scalar-only
+// SessionSnapshot values. Never touches any @Attribute(.externalStorage) array, so
+// loading all sessions is safe regardless of session count.
+@ModelActor
+actor AllSessionsStatsActor {
+    func buildSnapshots() throws -> (snapshots: [SessionSnapshot], key: String) {
+        let desc = FetchDescriptor<DriveSession>(
+            predicate: #Predicate { !$0.isDraft },
+            sortBy: [SortDescriptor(\DriveSession.startDate, order: .reverse)]
+        )
+        let sessions = try modelContext.fetch(desc)
+        let latest = sessions.first?.startDate.timeIntervalSinceReferenceDate ?? 0
+        let key = "v2:\(sessions.count):\(Int(latest))"
+        return (sessions.map { $0.statsSnapshot }, key)
     }
 }
 
