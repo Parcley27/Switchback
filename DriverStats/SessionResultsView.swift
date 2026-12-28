@@ -76,9 +76,11 @@ struct SessionResultsView: View {
                 let scale = displayScale
                 isSaving = true
                 Task {
-                    await geocodePlaceNames(session: session, start: startCoord, end: endCoord)
+                    // The drive is already saved. Names don't depend on the route or its pictures.
+                    async let names: Void = geocodePlaceNames(session: session, start: startCoord, end: endCoord)
                     await fillRouteGaps(session: session)
                     await precacheThumbnails(for: session, scale: scale)
+                    await names
                     isSaving = false
                 }
             }
@@ -816,6 +818,7 @@ private struct SplitSessionSheet: View {
             halves = [true, false].map { DriveSession(splitting: original, at: splitIdx, isFirst: $0) }
             for half in halves {
                 half.recompute(settings)
+                half.finishSurfaceEvents(threshold: settings.surfaceThreshold)
                 modelContext.insert(half)
                 half.trip = original.trip
             }

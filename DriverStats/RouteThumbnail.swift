@@ -184,14 +184,17 @@ func precacheThumbnails(for session: DriveSession, scale: CGFloat) async {
     let coords = drive.thumbnailCoordinates
     guard coords.count >= 2 else { return }
     let size = CGSize(width: 76, height: 70)
-    for scheme in [ColorScheme.light, .dark] {
+    @MainActor @Sendable func render(_ scheme: ColorScheme) async {
         let key = RouteSnapshotCache.key(for: drive, size: size, colorScheme: scheme)
-        guard !RouteSnapshotCache.shared.hasImage(for: key) else { continue }
+        guard !RouteSnapshotCache.shared.hasImage(for: key) else { return }
         if let img = await makeRouteThumbnail(
             polylines: [(coords, drive.driveMode.uiColor)], size: size, scale: scale, colorScheme: scheme) {
             RouteSnapshotCache.shared.store(img, for: key)
         }
     }
+    async let light: Void = render(.light)
+    async let dark: Void = render(.dark)
+    _ = await (light, dark)
 }
 
 // MARK: - RouteThumbnailView

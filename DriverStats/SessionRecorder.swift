@@ -99,6 +99,7 @@ final class SessionRecorder: ObservableObject {
 
         let session = savedDraft(in: context)
         session.apply(result: result)
+        session.finishSurfaceEvents(threshold: AnalysisSettings.stored().surfaceThreshold)
         session.isDraft = false
         try? context.save()
         draft = nil
@@ -130,6 +131,7 @@ final class SessionRecorder: ObservableObject {
         for orphan in orphans {
             orphan.deriveStopsFromRoute()  // the score depends on moving time
             orphan.recompute(settings)
+            orphan.finishSurfaceEvents(threshold: settings.surfaceThreshold)
             orphan.refreshThumbnail()
             orphan.isDraft = false
         }

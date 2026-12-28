@@ -41,6 +41,18 @@ extension SwitchbackTests {
             #expect(try store.count() == 1)
         }
 
+        /// A new drive is complete after its one save; the background upgrade has nothing to redo.
+        @Test func aFinishedDriveNeedsNoSecondPass() async throws {
+            let store = try TestStore(), recorder = SessionRecorder()
+            recorder.begin(location: LocationManager(), motion: MotionManager(), context: store.context)
+            _ = recorder.finalize(result: result(), context: store.context)
+            #expect(try await store.summaries().map(\.needsUpgrade) == [false])
+            let saved = try #require(try store.reloaded(referenceDate)), before = saved.events
+            #expect(before.types.contains(5))   // the bump in the sample data
+            saved.recomputeSurfaceEvents(threshold: AnalysisSettings.stored().surfaceThreshold)
+            #expect(saved.events == before)
+        }
+
         @Test func stoppingWithoutADraftStillSaves() throws {
             let store = try TestStore()
             _ = SessionRecorder().finalize(result: result(), context: store.context)

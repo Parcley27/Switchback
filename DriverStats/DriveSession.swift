@@ -227,7 +227,10 @@ final class DriveSession {
     /// the combination of the two; recomputing would drop the events of the half that has none.
     static func merged(_ a: DriveSession, _ b: DriveSession, _ settings: AnalysisSettings) -> DriveSession {
         let merged = DriveSession(merging: a, with: b)
-        if a.sensors.fwd.isEmpty == b.sensors.fwd.isEmpty { merged.recompute(settings) }
+        if a.sensors.fwd.isEmpty == b.sensors.fwd.isEmpty {
+            merged.recompute(settings)
+            merged.finishSurfaceEvents(threshold: settings.surfaceThreshold)
+        }
         return merged
     }
 
@@ -562,8 +565,14 @@ final class DriveSession {
             new.surfaceEventsVersion = surfaceEventsVersion
         }
         guard let recording, recording.surfaceEventsVersion < Self.currentSurfaceEventsVersion else { return }
-        recomputeSurfaceEvents(threshold: surfaceThreshold)
-        recording.surfaceEventsVersion = Self.currentSurfaceEventsVersion
+        finishSurfaceEvents(threshold: surfaceThreshold)
+    }
+
+    /// The surface-event pass, done before a new drive's first save. Otherwise the background
+    /// upgrade would load, analyse, and save the drive a second time.
+    func finishSurfaceEvents(threshold: Double) {
+        recomputeSurfaceEvents(threshold: threshold)
+        recording?.surfaceEventsVersion = Self.currentSurfaceEventsVersion
     }
 
     var movingTimeSeconds: Double { max(0, durationSeconds - stoppingTimeSeconds) }
