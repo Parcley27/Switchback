@@ -94,7 +94,9 @@ nonisolated final class RouteSnapshotCache: @unchecked Sendable {
 
 // MARK: - Async snapshot builder
 
-func makeRouteThumbnail(
+/// Runs off the main thread, so drawing never holds up scrolling or the summary after a drive.
+@concurrent
+nonisolated func makeRouteThumbnail(
     polylines: [(coords: [CLLocationCoordinate2D], color: UIColor)],
     size: CGSize,
     scale: CGFloat,
@@ -216,7 +218,7 @@ struct RouteThumbnailView: View {
     var body: some View {
         let cacheKey = key(colorScheme)
         ThumbnailImage(image: image ?? RouteSnapshotCache.shared.memoryImage(for: cacheKey),
-                       isLoading: session.totalDistanceM > 0)
+                       isLoading: session.totalDistanceM > 0 && (session.thumbnailPolyline?.isEmpty == false || session.needsUpgrade))
         .task(id: cacheKey) {
             guard session.totalDistanceM > 0 else { return }
             let coords = session.thumbnailCoordinates

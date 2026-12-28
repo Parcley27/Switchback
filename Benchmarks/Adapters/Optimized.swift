@@ -60,6 +60,7 @@ let storeFolder = ["check", "library", "upgrade", "test-drives"].contains(suite)
             t = Bench.now(); await StoreMaintenance(container: c).upgrade(before, surfaceThreshold: 0.4); Bench.record("one-time: background upgrade, 100 drives", [Double(Bench.now() - t) / 1e6])
             let left = try await index.allDrives().filter(\.needsUpgrade).count; print("CHECK|drives left to upgrade|\(left)"); return
         }
+        if suite.hasPrefix("save") || suite.hasPrefix("citymap") { try await runCity(); return }
         for n in [100, 300] where wants("whole\(n)") {
             let (c, index) = try await upgraded("lib\(n).store")
             await Bench.run("launch: draft recovery, \(n) drives", reps: 15, prepare: { ModelContext(c) }) { SessionRecorder().recoverDrafts(context: $0) }
@@ -109,6 +110,33 @@ let storeFolder = ["check", "library", "upgrade", "test-drives"].contains(suite)
         }
         let c = ModelContext(lib); for x in try c.fetch(FetchDescriptor<DriveSession>(predicate: #Predicate { $0.isDraft })) { c.delete(x) }; try c.save()
     } catch { print("BENCHFAIL|fatal|\(error)") }
+}
+
+/// Suites save100, save300, citymap: what follows Stop, and the map, with every drive in one city.
+@MainActor func runCity() async throws {
+    for n in [100, 300] where suite == "save\(n)" || (suite == "citymap" && n == 300) {
+        let (lib, _) = try await upgraded("city\(n).store"), c = lib.mainContext; try removeLeftovers(c)
+        let library = DriveLibrary(container: lib); library.showTestDrives = false; await library.reload()
+        print("SETUP|city\(n)|\(Int(Bench.footprintMB())) MB"); fflush(stdout)
+        if suite == "citymap" { await timeMap("map, 300 in one city", AllDrivesMapTabView().environment(library).modelContainer(lib)); return }
+        for (label, seconds, reps) in [("30 min drive", 1800, 5), ("2 h drive", 7200, 3)] {
+            await Bench.run("\(label): write to the store", reps: 5, prepare: { () -> (SessionResult, SessionRecorder) in
+                let r = SessionRecorder(); r.begin(location: LocationManager(), motion: MotionManager(), context: c); return (finishedDrive(seconds: seconds, seed: 7), r)
+            }) { result, r in c.delete(r.finalize(result: result, context: c)) }
+            try c.save(); await library.reload()
+            try await timeSave("\(label) into \(n)", seconds: seconds, reps: reps, screen: { stage, recorder in
+                SaveStage(stage: stage) { HistoryView() }.environment(library).environmentObject(recorder).modelContainer(lib)
+            }) { result in
+                let start = result.stats.startDate
+                let saved = { library.drives.first { $0.startDate == start && !$0.isDraft } }
+                return SaveSteps(begin: { let r = SessionRecorder(); r.begin(location: LocationManager(), motion: MotionManager(), context: c); return r },
+                                 totalsReady: { saved() != nil && library.stats?.driveCount == n + 1 },
+                                 allDone: { guard let d = saved(), !d.needsUpgrade, d.startPlaceName != nil else { return false }
+                                     return [ColorScheme.light, .dark].allSatisfy { RouteSnapshotCache.shared.hasImage(for: RouteSnapshotCache.key(for: d, colorScheme: $0)) } },
+                                 cleanUp: { for d in try c.fetch(FetchDescriptor<DriveSession>(predicate: #Predicate { $0.startDate >= start })) { c.delete(d) }; try c.save(); await library.reload() })
+            }
+        }
+    }
 }
 
 // MARK: - Equivalence

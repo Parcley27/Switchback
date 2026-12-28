@@ -35,6 +35,32 @@ The live strip did not keep its earlier 1.9x (2.75 → 1.45 ms). Over three runs
 against 2.9 ms, with a better best case (1.7–2.0 against 2.6 ms) and a worse slowest redraw (18–20 against
 8–12 ms). The original's scrubbing varied between 6.4 and 11.9 ms, so that ratio is 18x to 38x.
 
+### Saving a drive, with every drive in one city
+
+`suite=save100`, `save300`, and `citymap` run the app's real screens on the 18 Pro: the summary that opens after
+Stop, with History open behind it, and the map. The library is 100 or 300 drives of 10 to 40 minutes, all
+starting within about 6 km of downtown Vancouver. Medians of 5 saves (30 min drive) or 3 (2 h drive).
+
+| | Before | After |
+|---|---:|---:|
+| Store a 30 min drive | 105 ms | 25 ms |
+| Store a 2 h drive | 334 ms | 22 ms |
+| Longest freeze, 30 min drive into 100 / 300 | 377 / 718 ms | 21 / 29 ms |
+| Longest freeze, 2 h drive into 100 / 300 | 517 / 800 ms | 29 / 29 ms |
+| Worst freeze in any save into 300 | 1,243 ms | 145 ms |
+| Totals include the drive, 30 min drive into 300 | 1,584 ms | 155 ms |
+| Everything finished, 30 min drive into 100 / 300 | 1,131 / 1,584 ms | 434 / 440 ms |
+| Peak memory while saving into 300 | 2.5 GB | 0.24 GB |
+| Open the map, 300 drives | 2,634 ms (frozen for 2,564) | 55 ms |
+| Longest freeze zooming the map | 317 ms | 31 ms |
+| Longest freeze panning the map (median of 6) | 59 ms | 27 ms |
+| Full street detail after zooming | 0.7–1.3 s | 0.6–1.1 s |
+
+"Everything finished" includes place names and map pictures from Apple's servers, so it varies with the network.
+The original read every drive in full on the main thread after each save to rebuild the totals, so the freeze grew
+with the library. About one save in four still has a single 130–185 ms hitch; its cause was not found.
+Freezes are gaps between main-thread frames; drawing done by MapKit on the GPU is not measured.
+
 One-time costs on the 18 Pro, for 100 drives: 0.6 s schema migration at first launch, then 6.4 s of
 background upgrade. The packed copies add about 20% to the store (140 MB next to 685 MB of
 originals, for 300 long drives).
@@ -70,11 +96,20 @@ of the two inputs. Any correct algorithm must therefore read every value its ans
 | Recompute one drive | Θ(m) with a stored-property read per sample | Θ(m) over arrays | Ω(m): any sample could be the new peak | yes |
 | Surface events | same | Θ(m) | Ω(m): any sample could be an event | yes |
 | Split or merge | Θ(m) | Θ(m) | Ω(m): the output has m samples | yes |
+| Save a drive | Θ(m) + Θ(all bytes ever recorded), on the main thread | Θ(m) + O(log n) | Ω(m): any sample left out is lost | yes, in m |
+| Work after a save | names, then pictures, then totals | all at once | the slowest single lookup | yes, given the lookups |
 | Scrubbing | Θ(m) data, plus the whole chart | O(1) lookup, plus the marker | Ω(1) | yes |
 | Drives of a trip | Θ(trip's recordings) | O(1) lookup, k drives shown | Ω(k) output | yes |
 | Packed arrays | ~20 bytes per value | 8 per Double, 4 per Float | 64 (or 32) bits: there are 2^64 patterns to tell apart | worst case only |
 
 Details:
+
+- **Saving.** The stored drive must contain all m samples, so any correct save writes Ω(m); the new one does that
+  once. O(log n) is adding the row to the date index. Nothing the user waits for depends on the other drives, which
+  the 100 and 300 columns confirm.
+- **After a save.** Two place names and two pictures come from the network, and none needs another's result (pictures
+  only wait for a gap in the route to be filled). Any schedule takes at least as long as its longest chain of dependent
+  steps, and running independent steps together achieves exactly that.
 
 - **Recompute.** The smoothing window is at most 10 samples, so the inner loop adds a constant factor
   and Θ(10m) = Θ(m). A running sum would remove the factor but accumulate rounding error, giving
@@ -86,6 +121,8 @@ Details:
 
 **Not provably optimal**, and left that way on purpose for up to 10,000 drives:
 
+- **Refreshing the list after a save** re-reads the light columns of every drive, Θ(n), in the background: 2 ms for 300
+  drives, 52 ms for 10,000. Adding just the new drive would be cheaper, but one full read also picks up iCloud changes.
 - **Search** scans all label text. A trigram or suffix index is asymptotically faster, but a
   keystroke already takes 0.29 ms, against an 8.3 ms frame at 120 Hz.
 - **Named places** compares each drive with each place. A spatial index would do less with many places.
@@ -101,8 +138,8 @@ Benchmarks/build.sh <baseline|optimized> <sim|device> <work-dir>
 ```
 
 This builds a separate app (`dev.PierceOxley.SwitchbackBench`) with its own data and no iCloud. Pass
-`suite=whole100`, `whole300`, `light`, `single`, `scrub`, `look`, `expect`, `check`, `library`, or
-`upgrade` as a launch argument. Run the baseline first: the optimized build starts from copies of its stores.
+`suite=whole100`, `whole300`, `light`, `single`, `scrub`, `look`, `expect`, `check`, `library`,
+`upgrade`, `citysetup` (baseline only, run before the next three), `save100`, `save300`, or `citymap` as a launch argument. Run the baseline first: the optimized build starts from copies of its stores.
 
 ## Test drives in the real app
 

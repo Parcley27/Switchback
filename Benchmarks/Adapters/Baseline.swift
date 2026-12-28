@@ -46,6 +46,42 @@ struct LiveChart: View {
     return lib
 }
 
+/// Suites save100, save300, citymap: what follows Stop, and the map, with every drive in one city.
+@MainActor func runCity() async throws {
+    for n in [100, 300] {
+        let lib = try openStore("city\(n).store")
+        try removeLeftovers(lib.mainContext)
+        // Resumes after the drives already written, in case an earlier run was cut off.
+        let have = try ModelContext(lib).fetchCount(FetchDescriptor<DriveSession>())
+        for (i, s) in cityScenarios.prefix(n).enumerated().dropFirst(have) {
+            try autoreleasepool { let c = ModelContext(lib); c.autosaveEnabled = false; let d = makeSession(s, GeneratedDrive(s)); d.surfaceEventsVersion = 1; c.insert(d); try c.save() }
+            if i % 10 == 0 { try await Task.sleep(for: .milliseconds(1)) }
+        }
+        print("SETUP|city\(n)|\(try ModelContext(lib).fetchCount(FetchDescriptor<DriveSession>())) drives|\(Int(Bench.footprintMB())) MB"); fflush(stdout)
+        if suite == "save\(n)" {
+            let c = lib.mainContext, migration = MigrationState(); migration.isComplete = true
+            for (label, seconds, reps) in [("30 min drive", 1800, 5), ("2 h drive", 7200, 3)] {
+                await Bench.run("\(label): write to the store", reps: 5, prepare: { () -> (SessionResult, SessionRecorder) in
+                    let r = SessionRecorder(); r.begin(location: LocationManager(), motion: MotionManager(), context: c); return (finishedDrive(seconds: seconds, seed: 7), r)
+                }) { result, r in c.delete(r.finalize(result: result, context: c)) }
+                try c.save()
+                try await timeSave("\(label) into \(n)", seconds: seconds, reps: reps, screen: { stage, recorder in
+                    SaveStage(stage: stage) { HistoryView() }.environment(migration).environmentObject(recorder).modelContainer(lib)
+                }) { result in
+                    let key = "v1:\(n + 1):\(Int(result.stats.startDate.timeIntervalSinceReferenceDate))"
+                    let watch = StatsFileWatch(containing: "\"" + key + "\"")
+                    let done = { watch.seen }
+                    let start = result.stats.startDate
+                    return SaveSteps(begin: { let r = SessionRecorder(); r.begin(location: LocationManager(), motion: MotionManager(), context: c); return r },
+                                     totalsReady: done, allDone: done,
+                                     cleanUp: { for d in try c.fetch(FetchDescriptor<DriveSession>(predicate: #Predicate { $0.startDate >= start })) { c.delete(d) }; try c.save() })
+                }
+            }
+        }
+        if suite == "citymap", n == 300 { await timeMap("map, 300 in one city", AllDrivesMapTabView().modelContainer(lib)) }
+    }
+}
+
 /// `suite=…` picks one group, so a memory kill in one group can't hide the others.
 let suite = CommandLine.arguments.first { $0.hasPrefix("suite=") }?.dropFirst(6).description ?? "all"
 func wants(_ s: String) -> Bool { suite == "all" || suite == s }
@@ -57,6 +93,7 @@ func wants(_ s: String) -> Bool { suite == "all" || suite == s }
             try await saveLook("strip", AccelStrip(title: "Forward", samples: lookSamples, value: \.forward))
             try await saveLook("scrub", ScrubSpeedChart(data: lookSpeeds, scrubFraction: .constant(0.4))); return
         }
+        if suite.hasPrefix("save") || suite.hasPrefix("citymap") || suite == "citysetup" { try await runCity(); return }
         let lib = try await library(300, scenarios)
         let lib100 = try await library(100, scenarios)
         let big = try openStore("light10k.store")
