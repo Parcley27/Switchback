@@ -10,6 +10,8 @@ import SwiftUI
 struct HistoryStatsView: View {
     @Environment(DriveLibrary.self) private var library
 
+    @AppStorage("ds.showDrivingScore") private var showDrivingScore = true
+
     private let G = 9.80665
 
     var body: some View {
@@ -18,14 +20,14 @@ struct HistoryStatsView: View {
                 let n = stats.driveCount
                 let totalHardEvents = stats.totalHardAccel + stats.totalHardBraking + stats.totalHardCornering
 
-                Section("Sessions & Time") {
-                    LabeledContent("Total sessions",       value: "\(n)")
+                Section("Drives & Time") {
+                    LabeledContent("Drives",               value: "\(n)")
                     LabeledContent("Days with drives",     value: "\(stats.totalDaysWithDrives)")
                     LabeledContent("Avg drives / week",    value: String(format: "%.1f", stats.avgDrivesPerWeek))
                     LabeledContent("Total drive time",     value: fmt(stats.totalDurationSeconds))
                     LabeledContent("Total moving time",    value: fmt(stats.totalMovingTimeSeconds))
                     LabeledContent("Total stopped time",   value: fmt(stats.totalStoppingTimeSeconds))
-                    LabeledContent("Avg session length",   value: formatDuration(stats.avgDurationSeconds))
+                    LabeledContent("Avg drive length",     value: formatDuration(stats.avgDurationSeconds))
                     LabeledContent("Avg moving time",      value: formatDuration(stats.avgMovingTimeSeconds))
                     LabeledContent("Total stops",          value: "\(stats.totalStops)")
                     LabeledContent("Avg stops / drive",    value: String(format: "%.1f", n == 0 ? 0 : Double(stats.totalStops) / Double(n)))
@@ -33,37 +35,39 @@ struct HistoryStatsView: View {
 
                 Section("Distance & Speed") {
                     LabeledContent("Total distance",       value: String(format: "%.1f km", stats.totalDistanceM / 1000))
-                    LabeledContent("Avg session distance", value: String(format: "%.1f km", stats.avgDistanceKm))
+                    LabeledContent("Avg distance", value: String(format: "%.1f km", stats.avgDistanceKm))
                     LabeledContent("Longest drive",        value: String(format: "%.1f km", stats.longestDriveKm))
                     if stats.shortestDriveKm > 0 {
                         LabeledContent("Shortest drive",   value: String(format: "%.1f km", stats.shortestDriveKm))
                     }
                     LabeledContent("Avg overall speed",    value: String(format: "%.1f km/h", stats.avgOverallSpeedMps * 3.6))
                     LabeledContent("Avg moving speed",     value: String(format: "%.1f km/h", stats.avgMovingSpeedMps * 3.6))
-                    LabeledContent("All-time top speed",   value: String(format: "%.1f km/h", stats.topSpeedMps * 3.6))
+                    LabeledContent("Top speed",   value: String(format: "%.1f km/h", stats.topSpeedMps * 3.6))
                 }
 
-                Section("Smoothness & Events") {
-                    LabeledContent("Avg smoothness score", value: String(format: "%.0f / 100", stats.avgScore))
-                    LabeledContent("Best session score",   value: String(format: "%.0f", stats.bestScore))
-                    LabeledContent("Worst session score",  value: String(format: "%.0f", stats.worstScore))
+                Section(showDrivingScore ? "Smoothness & Events" : "Events") {
+                    if showDrivingScore {
+                        LabeledContent("Avg smoothness",   value: String(format: "%.0f / 100", stats.avgScore))
+                        LabeledContent("Smoothest drive",  value: String(format: "%.0f", stats.bestScore))
+                        LabeledContent("Roughest drive",   value: String(format: "%.0f", stats.worstScore))
+                    }
                     LabeledContent("Total hard events",    value: "\(totalHardEvents)")
                     LabeledContent("Accel / brake / corner",
                                    value: "\(stats.totalHardAccel) / \(stats.totalHardBraking) / \(stats.totalHardCornering)")
                     LabeledContent("Avg hard events / drive", value: String(format: "%.1f", n == 0 ? 0 : Double(totalHardEvents) / Double(n)))
-                    LabeledContent("Total surface events", value: "\(stats.totalSurfaceEvents)")
-                    LabeledContent("Avg surface / drive",  value: String(format: "%.1f", n == 0 ? 0 : Double(stats.totalSurfaceEvents) / Double(n)))
+                    LabeledContent("Total bumps", value: "\(stats.totalSurfaceEvents)")
+                    LabeledContent("Avg bumps / drive",  value: String(format: "%.1f", n == 0 ? 0 : Double(stats.totalSurfaceEvents) / Double(n)))
                 }
 
                 Section("Acceleration") {
-                    LabeledContent("Best peak net g",
+                    LabeledContent("Highest g-force",
                                    value: String(format: "%.2f g  (%.1f m/s²)", stats.bestPeakNet, stats.bestPeakNet * G))
-                    LabeledContent("Avg peak net g",       value: String(format: "%.2f g", stats.avgPeakNet))
-                    LabeledContent("Best peak forward",    value: String(format: "%.2f g", stats.bestPeakForward))
-                    LabeledContent("Best peak braking",    value: String(format: "%.2f g", stats.bestPeakBraking))
-                    LabeledContent("Best peak cornering",  value: String(format: "%.2f g", stats.bestPeakCornering))
-                    LabeledContent("Avg RMS net",          value: String(format: "%.3f g", stats.avgRmsNet))
-                    LabeledContent("Best peak jerk",       value: String(format: "%.2f g/s", stats.bestPeakJerk))
+                    LabeledContent("Avg peak g-force",       value: String(format: "%.2f g", stats.avgPeakNet))
+                    LabeledContent("Hardest acceleration",    value: String(format: "%.2f g", stats.bestPeakForward))
+                    LabeledContent("Hardest braking",    value: String(format: "%.2f g", stats.bestPeakBraking))
+                    LabeledContent("Hardest cornering",  value: String(format: "%.2f g", stats.bestPeakCornering))
+                    LabeledContent("Avg RMS",          value: String(format: "%.3f g", stats.avgRmsNet))
+                    LabeledContent("Highest jerk",       value: String(format: "%.2f g/s", stats.bestPeakJerk))
                     LabeledContent("Avg peak jerk",        value: String(format: "%.2f g/s", stats.avgPeakJerk))
                 }
 
@@ -72,7 +76,7 @@ struct HistoryStatsView: View {
                     LabeledContent("Off-road",             value: "\(stats.offroadSessionCount)")
                     LabeledContent("Racing",               value: "\(stats.racingSessionCount)")
                     if stats.totalLapSplits > 0 {
-                        LabeledContent("Total lap splits", value: "\(stats.totalLapSplits)")
+                        LabeledContent("Laps", value: "\(stats.totalLapSplits)")
                     }
                 }
 

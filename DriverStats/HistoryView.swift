@@ -12,8 +12,8 @@ import SwiftUI
 // MARK: - Filter types
 
 private enum TimeFilter: String, CaseIterable, Hashable {
-    case thisWeek  = "This Week"
-    case thisMonth = "This Month"
+    case thisWeek  = "7 Days"
+    case thisMonth = "30 Days"
 }
 
 private enum DurationFilter: String, CaseIterable, Hashable {
@@ -39,6 +39,8 @@ struct HistoryView: View {
     @State private var editMode: EditMode = .inactive
     @State private var selection: Set<RowID> = []
     @State private var showMergeConfirmation = false
+    @State private var cannotMergeReason: String? = nil
+    @State private var showDeleteConfirmation = false
     @State private var pendingNewTrip: Trip? = nil
     @State private var showingTripNamePrompt = false
     @State private var pendingTripName = ""
@@ -84,41 +86,54 @@ struct HistoryView: View {
             }
         }
         .animation(.easeOut(duration: 0.3), value: library.isLoaded)
-        .navigationTitle("History")
+        .navigationTitle(!isSelecting ? "History" : selection.isEmpty ? "Select Drives" : "\(selection.count) Selected")
         .searchable(text: $searchText, prompt: "Search drives…")
         .toolbar {
-            ToolbarItemGroup(placement: .navigationBarTrailing) {
-                if editMode == .active {
-                    if mergeCandidate != nil {
-                        Button("Merge") {
-                            showMergeConfirmation = true
-                        }
-                    }
-                    if selection.count >= 2, !selection.contains(where: \.isTest) {
-                        Button("Trip") {
-                            pendingTripName = ""
-                            showingTripNamePrompt = true
-                        }
-                    }
-                }
-                Button(editMode == .active ? "Done" : "Edit") {
-                    withAnimation {
-                        if editMode == .active {
-                            editMode = .inactive
-                            selection.removeAll()
-                        } else {
-                            editMode = .active
-                        }
-                    }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button(isSelecting ? "Done" : "Select") {
+                    withAnimation { isSelecting ? stopSelecting() : (editMode = .active) }
                 }
                 .disabled(library.drives.isEmpty)
             }
+            if isSelecting {
+                ToolbarItemGroup(placement: .bottomBar) {
+                    Button("Trip") {
+                        pendingTripName = ""
+                        showingTripNamePrompt = true
+                    }
+                    .disabled(selection.isEmpty || selection.contains(where: \.isTest))
+                    Button("Merge") {
+                        if let problem = mergeProblem { cannotMergeReason = problem } else { showMergeConfirmation = true }
+                    }
+                    .disabled(selection.count != 2)
+                    Spacer()
+                    Button("Delete", systemImage: "trash", role: .destructive) { showDeleteConfirmation = true }
+                        .disabled(selection.isEmpty)
+                }
+            }
         }
+        .toolbarVisibility(isSelecting ? .hidden : .automatic, for: .tabBar)
+        // Only drives that are on screen may be selected, so an action never touches a hidden one.
+        .onChange(of: [searchText, "\(activeTimeFilter as Any)", "\(activeDurationFilter as Any)", "\(useCustomRange)\(customStartDate)\(customEndDate)"]) { selection.removeAll() }
         .alert("Merge 2 Drives?", isPresented: $showMergeConfirmation) {
             Button("Merge", role: .destructive, action: performMerge)
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("The gap between these drives will count as stopping time. Both original sessions will be replaced by a single combined session.")
+            Text("They become one drive. The time between them counts as stopped.")
+        }
+        .alert("Can’t Merge These Drives", isPresented: Binding(get: { cannotMergeReason != nil }, set: { if !$0 { cannotMergeReason = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(cannotMergeReason ?? "")
+        }
+        .alert(selection.count == 1 ? "Delete This Drive?" : "Delete \(selection.count) Drives?", isPresented: $showDeleteConfirmation) {
+            Button("Delete", role: .destructive) {
+                library.delete(selection, in: modelContext)
+                withAnimation { stopSelecting() }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This can’t be undone.")
         }
         .alert("Name This Trip", isPresented: $showingTripNamePrompt) {
             TextField("e.g. Road Trip, Daily Commute", text: $pendingTripName)
@@ -129,7 +144,7 @@ struct HistoryView: View {
             NavigationStack {
                 TripView(trip: trip)
                     .toolbar {
-                        ToolbarItem(placement: .navigationBarTrailing) {
+                        ToolbarItem(placement: .confirmationAction) {
                             Button("Done") { pendingNewTrip = nil }
                         }
                     }
@@ -137,10 +152,12 @@ struct HistoryView: View {
         }
         .sheet(isPresented: $showDateRangePicker) {
             DateRangePickerSheet(
-                startDate: $customStartDate,
-                endDate: $customEndDate,
-                isPresented: $showDateRangePicker
-            ) {
+                startDate: customStartDate,
+                endDate: customEndDate,
+                onClear: useCustomRange ? { useCustomRange = false } : nil
+            ) { start, end in
+                customStartDate = start
+                customEndDate = end
                 useCustomRange = true
                 activeTimeFilter = nil
             }
@@ -149,26 +166,39 @@ struct HistoryView: View {
 
     // MARK: - Merge logic
 
-    private var mergeCandidate: (DriveSummary, DriveSummary)? {
-        guard selection.count == 2 else { return nil }
-        let picked = library.drives.filter { selection.contains($0.id) }
-        guard picked.count == 2, picked[0].isTest == picked[1].isTest else { return nil }
-        let first  = picked[0].startDate <= picked[1].startDate ? picked[0] : picked[1]
-        let second = picked[0].startDate <= picked[1].startDate ? picked[1] : picked[0]
-        let gap = second.startDate.timeIntervalSince(
-            first.startDate.addingTimeInterval(first.durationSeconds))
-        guard gap >= 0, gap < mergeWindowMinutes * 60 else { return nil }
-        return (first, second)
+    /// The two selected drives, earlier one first.
+    private var selectedPair: (DriveSummary, DriveSummary)? {
+        let picked = library.drives.filter { selection.contains($0.id) }.sorted { $0.startDate < $1.startDate }
+        return picked.count == 2 ? (picked[0], picked[1]) : nil
+    }
+
+    /// Why the selected pair can't be merged; nil when it can.
+    private var mergeProblem: String? {
+        guard let (first, second) = selectedPair else { return "Select two drives." }
+        if first.isTest != second.isTest { return "A test drive can’t be merged with a real one." }
+        let gap = second.startDate.timeIntervalSince(first.endDate)
+        if gap < 0 { return "These drives overlap in time." }
+        if gap >= mergeWindowMinutes * 60 {
+            let apart = Duration.seconds(gap).formatted(.units(allowed: [.days, .hours, .minutes], width: .wide, maximumUnitCount: 2))
+            return "These drives are \(apart) apart. The limit is \(Int(mergeWindowMinutes)) minutes. You can change it in Settings."
+        }
+        return nil
+    }
+
+    private var isSelecting: Bool { editMode == .active }
+
+    private func stopSelecting() {
+        editMode = .inactive
+        selection.removeAll()
     }
 
     private func performMerge() {
         DriveWrites.exclusively(mergeSelection)
-        selection.removeAll()
-        withAnimation { editMode = .inactive }
+        withAnimation { stopSelecting() }
     }
 
     private func mergeSelection() {
-        guard let (a, b) = mergeCandidate,
+        guard mergeProblem == nil, let (a, b) = selectedPair,
               let first = library.session(a.id, in: modelContext),
               let second = library.session(b.id, in: modelContext) else { return }
         // If both sessions belong to the same trip, keep the merged result in that trip
@@ -196,10 +226,7 @@ struct HistoryView: View {
         let trip = Trip(name: trimmed.isEmpty ? "Trip" : trimmed)
         modelContext.insert(trip)
         for id in picked { library.edit(id, in: modelContext) { $0.trip = trip } }
-        if quickTripSession == nil {
-            selection.removeAll()
-            withAnimation { editMode = .inactive }
-        }
+        if quickTripSession == nil { withAnimation { stopSelecting() } }
         quickTripSession = nil
         try? modelContext.save()
         pendingNewTrip = trip
@@ -240,7 +267,7 @@ private struct HistoryListContent: View {
                 let cutoff = cal.date(byAdding: .day, value: -7, to: Date()) ?? Date()
                 result = result.filter { $0.startDate >= cutoff }
             case .thisMonth:
-                let cutoff = cal.date(byAdding: .month, value: -1, to: Date()) ?? Date()
+                let cutoff = cal.date(byAdding: .day, value: -30, to: Date()) ?? Date()
                 result = result.filter { $0.startDate >= cutoff }
             }
         } else if useCustomRange {
@@ -278,9 +305,9 @@ private struct HistoryListContent: View {
         let todayStart     = cal.startOfDay(for: now)
         let yesterdayStart = cal.date(byAdding: .day,   value: -1, to: todayStart) ?? todayStart
         let weekCutoff     = cal.date(byAdding: .day,   value: -7, to: now) ?? now
-        let monthCutoff    = cal.date(byAdding: .month, value: -1, to: now) ?? now
-        let cutoffs = [("Today", todayStart), ("Yesterday", yesterdayStart), ("This Week", weekCutoff),
-                       ("This Month", monthCutoff), ("Earlier", Date.distantPast)]
+        let monthCutoff    = cal.date(byAdding: .day,   value: -30, to: now) ?? now
+        let cutoffs = [("Today", todayStart), ("Yesterday", yesterdayStart), ("Last 7 Days", weekCutoff),
+                       ("Last 30 Days", monthCutoff), ("Earlier", Date.distantPast)]
         var groups: [DriveGroup] = []
         var from = 0
         for (header, cutoff) in cutoffs {
@@ -297,12 +324,20 @@ private struct HistoryListContent: View {
 
     @ViewBuilder
     private func driveRow(for session: DriveSummary) -> some View {
-        NavigationLink(destination: DriveDetailScreen(id: session.id)) {
-            SessionCardView(session: session)
+        Group {
+            // A link is dimmed while selecting, so the card stands alone then.
+            if editMode == .active {
+                SessionCardView(session: session)
+            } else {
+                NavigationLink(destination: DriveDetailScreen(id: session.id)) { SessionCardView(session: session) }
+                    .navigationLinkIndicatorVisibility(.hidden)
+            }
         }
         // A drive that is still being recorded can't be erased, merged, or added to a trip.
-        .deleteDisabled(session.isDraft)
         .selectionDisabled(session.isDraft)
+        .swipeActions(edge: .trailing) {
+            if !session.isDraft { deleteButton(session) }
+        }
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
         .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
@@ -330,6 +365,21 @@ private struct HistoryListContent: View {
                     }
                 }
             }
+            if !session.isDraft {
+                Divider()
+                deleteButton(session)
+            }
+        }
+    }
+
+    private func deleteButton(_ session: DriveSummary) -> some View {
+        Button("Delete", systemImage: "trash", role: .destructive) { library.delete([session.id], in: modelContext) }
+    }
+
+    private func deleteButton(_ trip: Trip) -> some View {
+        Button("Delete Trip", systemImage: "trash", role: .destructive) {
+            modelContext.delete(trip)
+            try? modelContext.save()
         }
     }
 
@@ -338,9 +388,9 @@ private struct HistoryListContent: View {
         if sessions.isEmpty {
             ScrollView {
                 ContentUnavailableView(
-                    "No sessions yet",
+                    "No Drives Yet",
                     systemImage: "car.fill",
-                    description: Text("Start a tracking session to record your drive.")
+                    description: Text("Drives you record appear here.")
                 )
                 .padding(.top, 60)
             }
@@ -352,7 +402,9 @@ private struct HistoryListContent: View {
                         activeTimeFilter: $activeTimeFilter,
                         activeDurationFilter: $activeDurationFilter,
                         useCustomRange: $useCustomRange,
-                        showDateRangePicker: $showDateRangePicker
+                        showDateRangePicker: $showDateRangePicker,
+                        rangeLabel: useCustomRange
+                            ? (customStartDate..<max(customStartDate, customEndDate)).formatted(.interval.day().month(.abbreviated)) : nil
                     )
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
@@ -376,13 +428,12 @@ private struct HistoryListContent: View {
                             NavigationLink(destination: TripView(trip: trip)) {
                                 TripCardView(trip: trip, summary: TripSummary(library.drives(inTrip: trip)))
                             }
+                            .navigationLinkIndicatorVisibility(.hidden)
+                            .swipeActions(edge: .trailing) { deleteButton(trip) }
+                            .contextMenu { deleteButton(trip) }
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.hidden)
                             .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
-                        }
-                        .onDelete { indexSet in
-                            indexSet.forEach { modelContext.delete(trips[$0]) }
-                            try? modelContext.save()
                         }
                     } header: {
                         Text("Trips")
@@ -396,17 +447,10 @@ private struct HistoryListContent: View {
                 // Drive cards — date-grouped when not filtering, flat when filtering
                 if filtered.isEmpty && isFiltering {
                     Section {
-                        VStack(spacing: 14) {
-                            ContentUnavailableView(
-                                "No results",
-                                systemImage: "magnifyingglass",
-                                description: Text("No drives match your search or filters.")
-                            )
-                            Button("Clear Filters") {
-                                clearAllFilters()
-                            }
-                            .font(.subheadline.weight(.medium))
-                            .padding(.bottom, 8)
+                        ContentUnavailableView {
+                            Label("No Drives Found", systemImage: "magnifyingglass")
+                        } actions: {
+                            Button("Clear Filters", action: clearAllFilters).buttonStyle(.bordered)
                         }
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
@@ -420,16 +464,13 @@ private struct HistoryListContent: View {
                                 .tracking(0.3)
                             Text("(0)")
                                 .font(.footnote)
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(.secondary)
                         }
                     }
                 } else if isFiltering {
                     Section {
                         ForEach(filtered) { session in
                             driveRow(for: session)
-                        }
-                        .onDelete { indexSet in
-                            library.delete(Set(indexSet.map { filtered[$0].id }), in: modelContext)
                         }
                     } header: {
                         HStack(spacing: 5) {
@@ -440,7 +481,7 @@ private struct HistoryListContent: View {
                                 .tracking(0.3)
                             Text("(\(filtered.count))")
                                 .font(.footnote)
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(.secondary)
                         }
                     }
                 } else {
@@ -448,9 +489,6 @@ private struct HistoryListContent: View {
                         Section {
                             ForEach(group.sessions) { session in
                                 driveRow(for: session)
-                            }
-                            .onDelete { indexSet in
-                                library.delete(Set(indexSet.map { group.sessions[group.sessions.startIndex + $0].id }), in: modelContext)
                             }
                         } header: {
                             Text(group.header)
@@ -474,6 +512,7 @@ private struct HistoryListContent: View {
 
 private struct HistoryStatsHeader: View {
     @Environment(DriveLibrary.self) private var library
+    @AppStorage("ds.showDrivingScore") private var showDrivingScore = true
 
     var body: some View {
         let cutoff = Calendar.current.date(byAdding: .day, value: -7, to: Date()) ?? Date()
@@ -488,34 +527,36 @@ private struct HistoryStatsHeader: View {
                         .textCase(.uppercase)
                         .foregroundStyle(.secondary)
                         .tracking(0.3)
+                    Spacer()
                 }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
             if let stats = library.stats {
-                LazyVGrid(
-                    columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3),
-                    spacing: 10
-                ) {
-                    StatCell(label: "Avg score",
-                             value: String(format: "%.0f", stats.avgScore),
-                             accent: true)
-                    StatCell(label: "Best peak",
+                StatGrid {
+                    if showDrivingScore {
+                        StatCell(label: "Avg score",
+                                 value: String(format: "%.0f", stats.avgScore),
+                                 accent: true)
+                    }
+                    StatCell(label: "Peak g",
                              value: String(format: "%.2f", stats.bestPeakNet),
                              unit: "g")
                     StatCell(label: "All drives",
                              value: "\(stats.driveCount)")
-                    StatCell(label: "This week",
-                             value: String(format: "%.0f", weeklyKm),
+                    StatCell(label: "Last 7 days",
+                             value: weeklyKm.formatted(.number.precision(.fractionLength(0))),
                              unit: "km")
-                    StatCell(label: "Total dist",
-                             value: String(format: "%.0f", stats.totalDistanceM / 1000),
+                    StatCell(label: "Distance",
+                             value: (stats.totalDistanceM / 1000).formatted(.number.precision(.fractionLength(0))),
                              unit: "km")
                     StatCell(label: "Total time",
                              value: formatTotalDrivingTime(stats.totalDurationSeconds))
                 }
 
-                if weeklyTrend.count >= 3 {
+                if showDrivingScore, weeklyTrend.count >= 3 {
                     CardSection("Smoothness trend",
                                 note: "last 7 days",
                                 innerPadding: 12) {
@@ -535,12 +576,8 @@ private struct HistoryStatsHeader: View {
                                 AxisValueLabel()
                             }
                         }
-                        .chartXAxis {
-                            AxisMarks(values: .automatic(desiredCount: min(weeklyTrend.count, 8))) {
-                                AxisGridLine()
-                                AxisValueLabel()
-                            }
-                        }
+                        .chartXScale(domain: 1...weeklyTrend.count)
+                        .chartXAxis(.hidden)
                         .frame(height: 90)
                     }
                 }
@@ -578,6 +615,7 @@ private struct FilterChipRow: View {
     @Binding var activeDurationFilter: DurationFilter?
     @Binding var useCustomRange: Bool
     @Binding var showDateRangePicker: Bool
+    let rangeLabel: String?
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -594,7 +632,7 @@ private struct FilterChipRow: View {
                 }
 
                 FilterChip(
-                    label: "Custom Range",
+                    label: rangeLabel ?? "Dates",
                     isActive: useCustomRange,
                     systemImage: "calendar"
                 ) {
@@ -631,10 +669,10 @@ private struct FilterChip: View {
             HStack(spacing: 4) {
                 if let systemImage {
                     Image(systemName: systemImage)
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.caption2.weight(.medium))
                 }
                 Text(label)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.footnote.weight(.medium))
                     .lineLimit(1)
             }
             .padding(.horizontal, 12)
@@ -644,7 +682,10 @@ private struct FilterChip: View {
                 in: Capsule()
             )
             .foregroundStyle(isActive ? Color.white : Color(.label))
+            .padding(.vertical, 7)  // a full-height tap target around the capsule
+            .contentShape(Rectangle())
         }
+        .accessibilityAddTraits(isActive ? .isSelected : [])
         .buttonStyle(.plain)
         .animation(.easeInOut(duration: 0.15), value: isActive)
     }
@@ -653,29 +694,30 @@ private struct FilterChip: View {
 // MARK: - Date range picker sheet
 
 private struct DateRangePickerSheet: View {
-    @Binding var startDate: Date
-    @Binding var endDate: Date
-    @Binding var isPresented: Bool
-    let onApply: () -> Void
+    @State var startDate: Date
+    @State var endDate: Date
+    /// Set when a range is already applied.
+    let onClear: (() -> Void)?
+    let onApply: (Date, Date) -> Void
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             Form {
                 DatePicker("From", selection: $startDate, displayedComponents: .date)
                 DatePicker("To", selection: $endDate, in: startDate..., displayedComponents: .date)
+                if let onClear {
+                    Button("Clear Dates", role: .destructive) { onClear(); dismiss() }
+                }
             }
-            .navigationTitle("Custom Date Range")
+            .navigationTitle("Date Range")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button("Cancel") { isPresented = false }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
                 }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("Apply") {
-                        onApply()
-                        isPresented = false
-                    }
-                    .fontWeight(.semibold)
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Apply") { onApply(startDate, max(startDate, endDate)); dismiss() }
                 }
             }
         }
@@ -705,41 +747,46 @@ private struct SessionCardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .top, spacing: 12) {
+            CardLayout {
                 RouteThumbnailView(session: session)
                     .frame(width: 88, height: 88)
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .accessibilityHidden(true)
 
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(primaryLabel)
-                            .font(.system(size: 17, weight: .semibold))
+                            .font(.headline)
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
 
-                        if geoLabels && session.routeLabel != nil {
-                            Text(session.startDate.formatted(date: .abbreviated, time: .omitted))
-                                .font(.system(size: 13))
-                                .foregroundStyle(.secondary)
+                        Group {
+                            if geoLabels && session.routeLabel != nil {
+                                Text(session.startDate.formatted(date: .abbreviated, time: .omitted))
+                            }
+                            if !session.isDraft { Text(timeRange) }
                         }
-
-                        Text(timeRange)
-                            .font(.system(size: 13))
-                            .foregroundStyle(.tertiary)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
 
                         if session.isTest {
                             Text("\(Image(systemName: "flask")) Test drive")
-                                .font(.system(size: 11, weight: .medium))
+                                .font(.caption2.weight(.medium))
                                 .foregroundStyle(.secondary)
+                        }
+                        if session.isDraft {
+                            Text("\(Image(systemName: "record.circle")) Recording")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(.red)
                         }
                     }
 
                     Spacer(minLength: 8)
 
-                    if session.driveMode == .normal {
-                        if showDrivingScore {
-                            ScoreRing(value: score, size: 42)
-                        }
+                    if session.isDraft {
+                        EmptyView()
+                    } else if session.driveMode == .normal {
+                        if showDrivingScore { ScoreRing(value: score, size: 42) }
                     } else {
                         DriveModeCircle(mode: session.driveMode)
                     }
@@ -747,19 +794,15 @@ private struct SessionCardView: View {
                 .frame(maxWidth: .infinity)
             }
 
-            Divider()
-                .padding(.top, 10)
-
-            HStack(spacing: 0) {
-                DriveStatPill(systemImage: "arrow.left.and.right", label: formatDistance(session.totalDistanceM))
-                Spacer()
-                DriveStatPill(systemImage: "clock", label: formatDuration(session.durationSeconds))
-                if session.driveMode.receivesScore {
-                    Spacer()
-                    DriveStatPill(systemImage: "speedometer", label: "\(Int(session.maxSpeedMps * 3.6)) km/h")
-                }
+            if !session.isDraft {
+                Divider()
+                    .padding(.vertical, 10)
+                DriveStatPills(pills: [
+                    DriveStatPill(systemImage: "arrow.left.and.right", label: formatDistance(session.totalDistanceM), name: "Distance"),
+                    DriveStatPill(systemImage: "clock", label: formatDuration(session.durationSeconds), name: "Duration"),
+                ] + (session.driveMode.receivesScore
+                     ? [DriveStatPill(systemImage: "speedometer", label: "\(Int(session.maxSpeedMps * 3.6)) km/h", name: "Top speed")] : []))
             }
-            .padding(.top, 10)
         }
         .padding(14)
         .background(Color(.secondarySystemGroupedBackground),
@@ -784,6 +827,8 @@ private struct DriveModeCircle: View {
                 .foregroundStyle(mode.color)
         }
         .frame(width: size, height: size)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(mode.label)
     }
 }
 

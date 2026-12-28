@@ -259,6 +259,35 @@ final class DriveLibrary {
         return (start, end)
     }
 
+    /// Names drives after the saved places they start or end in. `removed` holds names that were
+    /// deleted or changed: drives still showing one fall back to the date.
+    func applyPlaceNames(clearing removed: Set<String> = []) {
+        let context = container.mainContext  // places always live in the real store
+        try? context.save()
+        let places = (try? context.fetch(FetchDescriptor<NamedLocation>())) ?? []
+        let gone = removed.subtracting(places.map(\.name))
+
+        func updated(_ current: String?, at coordinate: CLLocationCoordinate2D) -> String? {
+            if let name = places.name(for: coordinate) { return name }
+            return current.flatMap { gone.contains($0) ? nil : $0 }
+        }
+
+        // Matching only needs the light endpoint columns; only drives whose name changes are opened.
+        DriveWrites.exclusively {
+            var changed = false
+            for drive in drives {
+                guard let ends = endpoints(of: drive, in: context) else { continue }
+                let start = updated(drive.startPlaceName, at: ends.start), end = updated(drive.endPlaceName, at: ends.end)
+                guard start != drive.startPlaceName || end != drive.endPlaceName,
+                      let session = session(drive.id, in: context) else { continue }
+                session.startPlaceName = start
+                session.endPlaceName = end
+                changed = true
+            }
+            if changed { save(context) }
+        }
+    }
+
     /// Removes drives from the list right away, then from the store. A drive that is still being
     /// recorded stays.
     func delete(_ ids: Set<RowID>, in context: ModelContext) {

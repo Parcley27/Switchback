@@ -8,75 +8,6 @@
 import Charts
 import SwiftUI
 
-// MARK: - Legacy components (kept while screens are being redesigned)
-
-struct StatusRow: View {
-    let label: String
-    let value: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label).font(.caption).foregroundStyle(.secondary)
-            Text(value).font(.system(.body, design: .monospaced))
-        }
-        .padding(.vertical, 2)
-    }
-}
-
-struct SpeedChart: View {
-    let speedsKph: [Double]
-    private var decimated: [(index: Int, speed: Double)] {
-        guard !speedsKph.isEmpty else { return [] }
-        let step = max(1, speedsKph.count / 500)
-        return stride(from: 0, to: speedsKph.count, by: step).map { (index: $0, speed: speedsKph[$0]) }
-    }
-    private var yMax: Double { max(speedsKph.max() ?? 10, 10) * 1.15 }
-    var body: some View {
-        Chart(decimated, id: \.index) { point in
-            AreaMark(x: .value("Time", point.index), y: .value("Speed", point.speed)).foregroundStyle(.blue.opacity(0.15))
-            LineMark(x: .value("Time", point.index), y: .value("Speed", point.speed)).foregroundStyle(.blue).lineStyle(StrokeStyle(lineWidth: 1.5))
-        }
-        .chartYScale(domain: 0...yMax).chartXAxis(.hidden).chartYAxisLabel("km/h", alignment: .trailing).frame(height: 110)
-    }
-}
-
-struct ElevationChart: View {
-    let altitudesM: [Double]
-    private var decimated: [(index: Int, alt: Double)] {
-        guard !altitudesM.isEmpty else { return [] }
-        let step = max(1, altitudesM.count / 500)
-        return stride(from: 0, to: altitudesM.count, by: step).map { (index: $0, alt: altitudesM[$0]) }
-    }
-    private var yRange: ClosedRange<Double> {
-        let mn = altitudesM.min() ?? 0; let mx = altitudesM.max() ?? 10
-        let pad = max((mx - mn) * 0.15, 5); return (mn - pad)...(mx + pad)
-    }
-    var body: some View {
-        Chart(decimated, id: \.index) { point in
-            AreaMark(x: .value("Time", point.index), y: .value("Altitude (m)", point.alt)).foregroundStyle(.brown.opacity(0.15))
-            LineMark(x: .value("Time", point.index), y: .value("Altitude (m)", point.alt)).foregroundStyle(.brown).lineStyle(StrokeStyle(lineWidth: 1.5))
-        }
-        .chartYScale(domain: yRange).chartXAxis(.hidden).chartYAxisLabel("m", alignment: .trailing).frame(height: 80)
-    }
-}
-
-struct SpeedLegendView: View {
-    let maxSpeedMps: Double
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("Speed color scale").font(.caption).foregroundStyle(.secondary)
-            HStack(spacing: 6) {
-                Text("0").font(.caption2).foregroundStyle(.secondary)
-                LinearGradient(colors: [.red, .orange, .yellow, .green],
-                               startPoint: .leading, endPoint: .trailing)
-                    .frame(height: 8).clipShape(Capsule())
-                Text(String(format: "%.0f km/h", maxSpeedMps * 3.6)).font(.caption2).foregroundStyle(.secondary)
-            }
-        }
-        .padding(.vertical, 2)
-    }
-}
-
 // MARK: - CardSection
 
 struct CardSection<Content: View>: View {
@@ -110,24 +41,6 @@ struct CardSection<Content: View>: View {
     }
 }
 
-// MARK: - SectionHeader
-
-struct SectionHeader: View {
-    let title: String
-    var note: String? = nil
-
-    init(_ title: String, note: String? = nil) { self.title = title; self.note = note }
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(title).font(.footnote).fontWeight(.medium).textCase(.uppercase).foregroundStyle(.secondary).tracking(0.3)
-            Spacer()
-            if let note { Text(note).font(.system(.caption, design: .monospaced)).foregroundStyle(.tertiary) }
-        }
-        .padding(.horizontal, 16)
-    }
-}
-
 // MARK: - Format helpers
 
 func formatDuration(_ seconds: Double) -> String {
@@ -139,31 +52,19 @@ func formatDistance(_ meters: Double) -> String {
     meters >= 1000 ? String(format: "%.1f km", meters / 1000) : String(format: "%.0f m", meters)
 }
 
-// MARK: - StatRow
+// MARK: - StatCell
 
-struct StatRow: View {
-    let label: String
-    let value: String
-    var si: String? = nil
-    var isLast: Bool = false
+/// Stat cells side by side, with fewer columns when the text is very large.
+struct StatGrid<Content: View>: View {
+    var columns = 3
+    @ViewBuilder let content: Content
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(alignment: .firstTextBaseline, spacing: 12) {
-                Text(label).font(.body).foregroundStyle(Color(.label))
-                Spacer()
-                if let si {
-                    Text(si).font(.system(.caption2, design: .monospaced)).foregroundStyle(.tertiary).frame(minWidth: 80, alignment: .trailing)
-                }
-                Text(value).font(.system(.footnote, design: .monospaced)).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
-            }
-            .padding(.vertical, 9)
-            if !isLast { Divider() }
-        }
+        let count = typeSize.isAccessibilitySize ? max(1, columns - 1) : columns
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: count), spacing: 10) { content }
     }
 }
-
-// MARK: - StatCell
 
 struct StatCell: View {
     let label: String
@@ -173,22 +74,26 @@ struct StatCell: View {
     var accent: Bool = false
     var cardBackground: Color = Color(.secondarySystemGroupedBackground)
     var valueSize: CGFloat = 21
+    @ScaledMetric(relativeTo: .title3) private var scale = 1.0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(label).font(.caption).foregroundStyle(.secondary)
+            Text(label).font(.caption).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.7)
             HStack(alignment: .firstTextBaseline, spacing: 3) {
                 Text(value)
-                    .font(.system(size: valueSize, weight: .semibold, design: .monospaced))
+                    .font(.system(size: valueSize * scale, weight: .semibold, design: .monospaced))
                     .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.5)
                     .foregroundStyle(accent ? Color.accentColor : Color(.label))
                 if let unit { Text(unit).font(.system(.caption2, design: .monospaced)).foregroundStyle(.secondary) }
             }
-            if let sub { Text(sub).font(.caption2).foregroundStyle(.tertiary) }
+            if let sub { Text(sub).font(.caption2).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.7) }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .padding(EdgeInsets(top: 11, leading: 13, bottom: 11, trailing: 13))
         .background(cardBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -249,7 +154,7 @@ struct Dial: View {
 
             VStack(spacing: 6) {
                 Text(String(format: "%.\(decimals)f", value))
-                    .font(.system(size: bigValue ? 40 : 27, weight: .semibold, design: .monospaced))
+                    .font(.system(size: bigValue ? size * 0.26 : 27, weight: .semibold, design: .monospaced))
                     .monospacedDigit()
                     .minimumScaleFactor(0.6)
                     .lineLimit(1)
@@ -257,12 +162,15 @@ struct Dial: View {
                     Text(unit).font(.system(.caption2, design: .monospaced)).foregroundStyle(.secondary)
                 }
                 if let label {
-                    Text(label).font(.caption2).foregroundStyle(.tertiary)
+                    Text(label).font(.caption2).foregroundStyle(.secondary)
                 }
             }
+            .dynamicTypeSize(...DynamicTypeSize.xLarge)  // has to fit inside the arc
+            .frame(maxWidth: size * 0.7)
             .padding(.top, size * 0.08)
         }
         .frame(width: size, height: size)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -445,6 +353,7 @@ struct ScoreRing: View {
     var value: Int = 84
     var label: String = ""
     var size: CGFloat = 64
+    @ScaledMetric(relativeTo: .headline) private var scale = 1.0
 
     private var ringColor: Color { value >= 80 ? .green : value >= 60 ? .orange : .red }
 
@@ -458,42 +367,14 @@ struct ScoreRing: View {
                     .rotationEffect(.degrees(-90))
                     .animation(.easeOut(duration: 0.5), value: value)
                 Text("\(value)")
-                    .font(.system(size: size * 0.34, weight: .semibold, design: .monospaced))
+                    .font(.system(size: size * scale * 0.34, weight: .semibold, design: .monospaced))
                     .monospacedDigit()
             }
-            .frame(width: size, height: size)
+            .frame(width: size * scale, height: size * scale)
             if !label.isEmpty { Text(label).font(.caption2).foregroundStyle(.secondary) }
         }
-    }
-}
-
-// MARK: - Sparkline
-
-struct Sparkline: View {
-    let data: [Double]
-    var color: Color = .accentColor
-    var showFill: Bool = true
-    var height: CGFloat = 56
-    var label: String? = nil
-    var unit: String? = nil
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if label != nil || unit != nil {
-                HStack {
-                    if let label { Text(label).font(.caption).foregroundStyle(.secondary) }
-                    Spacer()
-                    if let unit { Text(unit).font(.system(.caption2, design: .monospaced)).foregroundStyle(.tertiary) }
-                }
-            }
-            Chart {
-                ForEach(Array(data.enumerated()), id: \.offset) { i, v in
-                    if showFill { AreaMark(x: .value("i", i), y: .value("v", v)).foregroundStyle(color.opacity(0.12)) }
-                    LineMark(x: .value("i", i), y: .value("v", v)).foregroundStyle(color).lineStyle(StrokeStyle(lineWidth: 1.6))
-                }
-            }
-            .chartXAxis(.hidden).chartYAxis(.hidden).frame(height: height)
-        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Smoothness \(value)")
     }
 }
 
@@ -522,7 +403,7 @@ struct AccelStrip: View {
             HStack {
                 Text(title).font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                Text(String(format: "±%.1f g", yRange)).font(.system(.caption2, design: .monospaced)).foregroundStyle(.tertiary)
+                Text(String(format: "±%.1f g", yRange)).font(.system(.caption2, design: .monospaced)).foregroundStyle(.secondary)
             }
             // One path per redraw. A Swift Charts version built 300 marks per strip, 10 times a second.
             Canvas { context, size in
@@ -584,35 +465,9 @@ struct BarMeter: View {
     }
 }
 
-// MARK: - StatusLamp
+// MARK: - Sensor state
 
 enum LampState { case ok, warn, bad, off }
-
-struct StatusLamp: View {
-    let state: LampState
-    let label: String
-    var detail: String? = nil
-
-    private var dotColor: Color {
-        switch state {
-        case .ok: return .green; case .warn: return .orange; case .bad: return .red; case .off: return Color(.tertiaryLabel)
-        }
-    }
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Circle().fill(dotColor).frame(width: 9, height: 9)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(label).font(.body).foregroundStyle(Color(.label))
-                if let detail { Text(detail).font(.system(.caption2, design: .monospaced)).foregroundStyle(.secondary) }
-            }
-            Spacer(minLength: 0)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .padding(EdgeInsets(top: 11, leading: 13, bottom: 11, trailing: 13))
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-}
 
 // MARK: - DriveStatPill
 
@@ -620,15 +475,48 @@ struct StatusLamp: View {
 struct DriveStatPill: View {
     let systemImage: String
     let label: String
+    /// What the icon stands for, read out by VoiceOver.
+    let name: String
 
     var body: some View {
         HStack(spacing: 4) {
-            Image(systemName: systemImage)
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(.tertiary)
-            Text(label)
-                .font(.system(size: 12, design: .monospaced))
-                .foregroundStyle(.secondary)
+            Image(systemName: systemImage).font(.caption2.weight(.medium))
+            Text(label).font(.caption.monospaced()).lineLimit(1)
         }
+        .foregroundStyle(.secondary)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(name) \(label)")
+    }
+}
+
+/// Pills spread across the card, or stacked when they don't fit side by side.
+struct DriveStatPills: View {
+    let pills: [DriveStatPill]
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 0) {
+                ForEach(pills.indices, id: \.self) { i in
+                    if i > 0 { Spacer(minLength: 8) }
+                    pills[i]
+                }
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(pills.indices, id: \.self) { pills[$0] }
+            }
+        }
+    }
+}
+
+/// Card content: picture beside the text, or above it when the text is very large.
+struct CardLayout<Content: View>: View {
+    @ViewBuilder let content: Content
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
+            : AnyLayout(HStackLayout(alignment: .top, spacing: 12))
+        layout { content }
     }
 }

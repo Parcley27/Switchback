@@ -14,7 +14,7 @@ final class NavigationUITests: XCTestCase {
     @MainActor
     func testLaunchesOnTheRecordTab() {
         let app = XCUIApplication.launchSwitchback()
-        XCTAssertTrue(app.navigationBars["Ready to Record"].waitForExistence(timeout: 20))
+        XCTAssertTrue(app.navigationBars["Record"].waitForExistence(timeout: 20))
         XCTAssertTrue(app.tabBars.buttons["Record"].isSelected)
         XCTAssertTrue(app.buttons["Start Recording"].exists)
     }
@@ -26,7 +26,7 @@ final class NavigationUITests: XCTestCase {
         app.open(tab: "Map"); XCTAssertTrue(app.staticTexts["Smoothness Score"].waitForExistence(timeout: 20))
         app.open(tab: "History"); XCTAssertTrue(app.navigationBars["History"].waitForExistence(timeout: 10))
         app.open(tab: "Settings"); XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 10))
-        app.open(tab: "Record"); XCTAssertTrue(app.navigationBars["Ready to Record"].waitForExistence(timeout: 10))
+        app.open(tab: "Record"); XCTAssertTrue(app.navigationBars["Record"].waitForExistence(timeout: 10))
     }
 }
 
@@ -68,7 +68,7 @@ final class DrivesUITests: XCTestCase {
         XCTAssertTrue(app.drive("Quarry").waitForExistence(timeout: 10))
         XCTAssertFalse(app.drive("Harbour → Hilltop").exists)
         field.typeText("zzz")
-        XCTAssertTrue(app.staticTexts["No results"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["No Drives Found"].waitForExistence(timeout: 10))
     }
 
     @MainActor

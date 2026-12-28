@@ -133,6 +133,21 @@ extension SwitchbackTests {
             #expect(await settles { library.recomputeState == .idle && library.drives.allSatisfy { $0.hardBrakingCount == 0 } })
         }
 
+        @Test func placesNameTheDrivesThatStartOrEndThere() async throws {
+            let (store, library) = try await filled([("Langley", "Surrey"), ("Old Home", nil), (nil, nil)])
+            let start = sampleRoute(seconds: 60).lats[0], startLon = sampleRoute(seconds: 60).lons[0]
+            let home = NamedLocation(name: "Home", latitude: start, longitude: startLon, radius: 100)
+            store.context.insert(home)
+            library.applyPlaceNames()
+            #expect(await settles { library.drives.allSatisfy { $0.startPlaceName == "Home" } })
+            #expect(library.drives.map(\.endPlaceName) == [nil, nil, "Surrey"])   // ends elsewhere: left alone
+
+            store.context.delete(home)
+            library.applyPlaceNames(clearing: ["Home"])
+            #expect(await settles { library.drives.allSatisfy { $0.startPlaceName == nil } })
+            #expect(library.drives.map(\.endPlaceName) == [nil, nil, "Surrey"])
+        }
+
         @Test func mergingReplacesBothDrives() async throws {
             let (store, library) = try await filled()
             let a = try #require(library.session(library.drives[1].id, in: store.context)), b = try #require(library.session(library.drives[0].id, in: store.context))

@@ -98,6 +98,7 @@ enum MapDisplayStyle: String, CaseIterable, Identifiable {
 
 struct AllDrivesMapView: View {
     let drives: [DriveSummary]
+    var showsLegend = true
     @Environment(DriveLibrary.self) private var library
     @State private var mapStyle: MapDisplayStyle = .standard
 
@@ -116,6 +117,7 @@ struct AllDrivesMapView: View {
             // map layer above ignores it so it renders full-bleed under the status bar/tab bar,
             // but this overlay content shouldn't sit under either).
             HStack(alignment: .top, spacing: 8) {
+                if showsLegend {
                 VStack(alignment: .leading, spacing: 8) {
                     // Score gradient
                     VStack(alignment: .leading, spacing: 3) {
@@ -140,7 +142,7 @@ struct AllDrivesMapView: View {
                                         .fill(mode.color)
                                         .frame(width: 16, height: 5)
                                     Text(mode.label)
-                                        .font(.system(size: 10))
+                                        .font(.caption2)
                                         .foregroundStyle(.secondary)
                                 }
                             }
@@ -149,6 +151,7 @@ struct AllDrivesMapView: View {
                 }
                 .padding(10)
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
 
                 Spacer(minLength: 8)
 
@@ -163,6 +166,9 @@ struct AllDrivesMapView: View {
                         .font(.system(size: 15, weight: .medium))
                         .frame(width: 34, height: 34)
                         .background(.regularMaterial, in: Circle())
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
+                        .accessibilityLabel("Map style")
                 }
             }
             .padding(.horizontal, 12)

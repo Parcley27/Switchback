@@ -35,7 +35,7 @@ struct SessionResultsView: View {
     let result: SessionResult
 
     @State private var didSave = false
-    @State private var isSaving = false
+    @State private var score: Int? = nil
     @State private var detail: DriveDetail
 
     init(result: SessionResult) {
@@ -48,20 +48,13 @@ struct SessionResultsView: View {
             DriveSessionContent(
                 detail: detail,
                 stats: result.stats,
-                lapSplits: result.lapSplits
+                lapSplits: result.lapSplits,
+                score: score
             )
             .navigationTitle("Drive Summary")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    if isSaving {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.mini)
-                            Text("Saving…").font(.footnote).foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                ToolbarItem(placement: .navigationBarTrailing) {
+                ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
             }
@@ -69,19 +62,18 @@ struct SessionResultsView: View {
                 guard !didSave else { return }
                 didSave = true
                 let session = recorder.finalize(result: result, context: modelContext)
+                score = Int(session.smoothnessScore)
                 guard let first = result.track.first, let last = result.track.last,
                       result.track.count >= 2 else { return }
                 let startCoord = first.coordinate
                 let endCoord = last.coordinate
                 let scale = displayScale
-                isSaving = true
                 Task {
-                    // The drive is already saved. Names don't depend on the route or its pictures.
+                    // The drive is already saved, and this carries on if the screen is closed. Names don't depend on the route or its pictures.
                     async let names: Void = geocodePlaceNames(session: session, start: startCoord, end: endCoord)
                     await fillRouteGaps(session: session)
                     await precacheThumbnails(for: session, scale: scale)
                     await names
-                    isSaving = false
                 }
             }
         }
@@ -160,11 +152,13 @@ struct DriveSessionView: View {
             stats: stats,
             lapSplits: session.lapSplitSeconds,
             dataSize: session.estimatedSizeBytes,
-            driveMode: session.driveMode
+            driveMode: session.driveMode,
+            score: session.driveMode == .normal ? Int(session.smoothnessScore) : nil
         )
         // Gap filling can add route points in the background after a drive is saved.
         .onChange(of: session.routePointCount) { detail = DriveDetail(session) }
         .navigationTitle(session.routeLabel ?? "Drive Summary")
+        .navigationSubtitle(session.startDate.formatted(date: .abbreviated, time: .shortened))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
@@ -183,28 +177,19 @@ struct DriveSessionView: View {
                         }
                         if detail.track.count >= 2 {
                             Divider()
-                            Button {
-                                pendingPlaceName = session.startPlaceName ?? ""
-                                renamingStart = true
-                            } label: {
-                                Label("Rename Start Place…", systemImage: "pencil")
+                            Menu("Start Place", systemImage: "mappin.circle") {
+                                Button("Rename…", systemImage: "pencil") {
+                                    pendingPlaceName = session.startPlaceName ?? ""
+                                    renamingStart = true
+                                }
+                                Button("Save as Named Location…", systemImage: "mappin.and.ellipse") { showingNameStartSheet = true }
                             }
-                            Button {
-                                pendingPlaceName = session.endPlaceName ?? ""
-                                renamingEnd = true
-                            } label: {
-                                Label("Rename End Place…", systemImage: "pencil")
-                            }
-                            Divider()
-                            Button {
-                                showingNameStartSheet = true
-                            } label: {
-                                Label("Save Start as Named Location", systemImage: "mappin.circle")
-                            }
-                            Button {
-                                showingNameEndSheet = true
-                            } label: {
-                                Label("Save End as Named Location", systemImage: "mappin.circle.fill")
+                            Menu("End Place", systemImage: "mappin.circle.fill") {
+                                Button("Rename…", systemImage: "pencil") {
+                                    pendingPlaceName = session.endPlaceName ?? ""
+                                    renamingEnd = true
+                                }
+                                Button("Save as Named Location…", systemImage: "mappin.and.ellipse") { showingNameEndSheet = true }
                             }
                         }
                         if detail.track.count >= 4, !session.isDraft {
@@ -212,11 +197,11 @@ struct DriveSessionView: View {
                             Button {
                                 showingSplitSheet = true
                             } label: {
-                                Label("Split Drive", systemImage: "scissors")
+                                Label("Split Drive…", systemImage: "scissors")
                             }
                         }
                     } label: {
-                        Image(systemName: "ellipsis.circle")
+                        Label("More", systemImage: "ellipsis")
                     }
                 }
             }
@@ -225,10 +210,10 @@ struct DriveSessionView: View {
             SplitSessionSheet(session: session, detail: detail, onSplitComplete: { dismiss() })
         }
         .sheet(isPresented: $showingNameStartSheet) {
-            NamedLocationFormView(existing: nil, initialCoordinate: session.startCoordinate)
+            NamedLocationFormView(existing: nil, initialCoordinate: session.startCoordinate, initialName: session.startPlaceName ?? "")
         }
         .sheet(isPresented: $showingNameEndSheet) {
-            NamedLocationFormView(existing: nil, initialCoordinate: session.endCoordinate)
+            NamedLocationFormView(existing: nil, initialCoordinate: session.endCoordinate, initialName: session.endPlaceName ?? "")
         }
         .alert("Rename Start Place", isPresented: $renamingStart) {
             TextField("Place name", text: $pendingPlaceName)
@@ -257,8 +242,10 @@ private struct DriveSessionContent: View {
     var lapSplits: [Double] = []
     var dataSize: Int? = nil
     var driveMode: DriveMode = .normal
+    var score: Int? = nil
 
     @AppStorage("ds.feltDirection") private var feltDirection: Bool = false
+    @AppStorage("ds.showDrivingScore") private var showDrivingScore = true
 
     @State private var showingFullscreenMap = false
     @State private var scrub = ScrubState()
@@ -297,14 +284,19 @@ private struct DriveSessionContent: View {
                                            trackColor: driveMode != .normal ? driveMode.uiColor : nil)
                             .frame(height: 200)
                             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .overlay(alignment: .topTrailing) {
-                                Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                    .font(.caption.weight(.semibold))
-                                    .padding(7)
-                                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 7))
-                                    .padding(8)
-                            }
                             .onTapGesture { showingFullscreenMap = true }
+                            .overlay(alignment: .topTrailing) {
+                                Button { showingFullscreenMap = true } label: {
+                                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                        .font(.caption.weight(.semibold))
+                                        .padding(7)
+                                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 7))
+                                        .frame(width: 44, height: 44)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Expand map")
+                            }
                         if driveMode == .normal {
                             speedLegend.padding(.top, 10)
                         } else {
@@ -314,12 +306,12 @@ private struct DriveSessionContent: View {
                 }
                 .sheet(isPresented: $showingFullscreenMap) {
                     NavigationStack {
-                        FullscreenRouteView(detail: detail)
+                        FullscreenRouteView(detail: detail, trackColor: driveMode != .normal ? driveMode.uiColor : nil)
                         .ignoresSafeArea(edges: .bottom)
                         .navigationTitle("Route")
                         .navigationBarTitleDisplayMode(.inline)
                         .toolbar {
-                            ToolbarItem(placement: .navigationBarTrailing) {
+                            ToolbarItem(placement: .confirmationAction) {
                                 Button("Done") { showingFullscreenMap = false }
                             }
                         }
@@ -335,8 +327,8 @@ private struct DriveSessionContent: View {
                          unit: "km/h", label: "top speed",
                          size: 130, zone: .accentColor)
                     Spacer()
-                    Dial(value: stats.peakNetAccel, max: 1,
-                         unit: "g", label: "peak net",
+                    Dial(value: stats.peakNetAccel, max: max(1, (stats.peakNetAccel * 2).rounded(.up) / 2),
+                         unit: "g", label: "peak g",
                          size: 130, zone: .orange, decimals: 2)
                     Spacer()
                 }
@@ -375,7 +367,7 @@ private struct DriveSessionContent: View {
 
             // Overview stat cells
             Section {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 10) {
+                StatGrid {
                     StatCell(label: "Duration",
                              value: formatDuration(stats.durationSeconds),
                              sub: "moving \(formatDuration(stats.movingTimeSeconds))")
@@ -391,9 +383,12 @@ private struct DriveSessionContent: View {
                              sub: "\(formatDuration(stats.stoppingTimeSeconds)) idle")
                     StatCell(label: "Hard events",
                              value: "\(stats.hardAccelCount + stats.hardBrakingCount + stats.hardCorneringCount)",
-                             sub: "\(stats.hardAccelCount)A · \(stats.hardBrakingCount)B · \(stats.hardCorneringCount)C",
                              accent: true)
-                    StatCell(label: "Surface", value: "\(stats.surfaceEventCount)", sub: "bumps")
+                    if showDrivingScore, let score {
+                        StatCell(label: "Smoothness", value: "\(score)", sub: "out of 100")
+                    } else {
+                        StatCell(label: "Bumps", value: "\(stats.surfaceEventCount)")
+                    }
                 }
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
@@ -437,7 +432,7 @@ private struct DriveSessionContent: View {
             }
             
             // Session timing + data size
-            Section("Session Data Information") {
+            Section("Details") {
                 LabeledContent("Started", value: stats.startDate.formatted(date: .abbreviated, time: .shortened))
                 if let end = stats.endDate {
                     LabeledContent("Ended", value: end.formatted(date: .abbreviated, time: .shortened))
@@ -458,11 +453,7 @@ private struct DriveSessionContent: View {
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
                 } header: {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text("g-g Envelope").textCase(nil)
-                        Spacer()
-                        Text("peak markers").font(.caption2.monospaced()).foregroundStyle(.tertiary).textCase(nil)
-                    }
+                    Text("G-Forces").textCase(nil)
                 }
             }
 
@@ -470,40 +461,40 @@ private struct DriveSessionContent: View {
             Section {
                 statRow("Peak acceleration",   fg(stats.peakForward, signed: true),  fm(stats.peakForward, signed: true))
                 statRow("Peak braking",        fg(stats.peakBraking, signed: true),  fm(stats.peakBraking, signed: true))
-                statRow("Average |a|",         fg(stats.avgLongitudinalAbs),         fm(stats.avgLongitudinalAbs))
+                statRow("Average",             fg(stats.avgLongitudinalAbs),         fm(stats.avgLongitudinalAbs))
                 statRow("RMS",                 fg(stats.rmsForward),                 fm(stats.rmsForward))
                 LabeledContent("Hard accel / brake",       value: "\(stats.hardAccelCount) / \(stats.hardBrakingCount)")
-                LabeledContent("Avg jerk |longitudinal|",  value: String(format: "%.2f g/s", stats.avgJerkLongitudinalAbs))
+                LabeledContent("Average jerk",  value: String(format: "%.2f g/s", stats.avgJerkLongitudinalAbs))
                 LabeledContent("Peak jerk fwd / brake",    value: String(format: "%.1f / %.1f g/s", stats.peakJerkForward, abs(stats.peakJerkBraking)))
             } header: {
-                sectionHeader("Longitudinal", note: "m/s² · g")
+                Text("Forward & Braking").textCase(nil)
             }
 
             // Lateral
             Section {
                 statRow("Peak right",      fg(stats.peakRight, signed: true),  fm(stats.peakRight, signed: true))
                 statRow("Peak left",       fg(stats.peakLeft, signed: true),   fm(stats.peakLeft, signed: true))
-                statRow("Average |a|",     fg(stats.avgLateralAbs),            fm(stats.avgLateralAbs))
+                statRow("Average",         fg(stats.avgLateralAbs),            fm(stats.avgLateralAbs))
                 statRow("RMS",             fg(stats.rmsLateral),               fm(stats.rmsLateral))
                 LabeledContent("Hard cornering",      value: "\(stats.hardCorneringCount)")
-                LabeledContent("Avg jerk |lateral|",  value: String(format: "%.2f g/s", stats.avgJerkLateralAbs))
+                LabeledContent("Average jerk",  value: String(format: "%.2f g/s", stats.avgJerkLateralAbs))
                 LabeledContent("Peak jerk R / L",     value: String(format: "%.1f / %.1f g/s", stats.peakJerkRight, abs(stats.peakJerkLeft)))
             } header: {
-                sectionHeader("Lateral", note: "m/s² · g")
+                Text("Cornering").textCase(nil)
             }
 
             // Vertical & Net
             Section {
-                LabeledContent("Surface events", value: "\(stats.surfaceEventCount)")
-                LabeledContent("Peak up / down",  value: String(format: "%+.2f / %.2f g", stats.peakUp, stats.peakDown))
-                statRow("Average |vertical|",    fg(stats.avgVerticalAbs),   fm(stats.avgVerticalAbs))
+                LabeledContent("Bumps", value: "\(stats.surfaceEventCount)")
+                LabeledContent("Peak up / down",  value: stats.peakUp == 0 && stats.peakDown == 0 ? "—" : String(format: "%+.2f / %.2f g", stats.peakUp, stats.peakDown))
+                statRow("Average vertical",    fg(stats.avgVerticalAbs),   fm(stats.avgVerticalAbs))
                 statRow("RMS vertical",          fg(stats.rmsVertical),      fm(stats.rmsVertical))
                 statRow("Net peak acceleration", fg(stats.peakNetAccel),     fm(stats.peakNetAccel))
                 statRow("Net avg acceleration",  fg(stats.avgNetAccel),      fm(stats.avgNetAccel))
                 statRow("Net RMS",               fg(stats.rmsNet),           fm(stats.rmsNet))
                 LabeledContent("Net peak jerk",  value: String(format: "%.1f g/s  (%.1f m/s³)", stats.peakNetJerk, stats.peakNetJerk * G))
             } header: {
-                sectionHeader("Vertical & Net", note: "m/s² · g")
+                Text("Vertical & Net").textCase(nil)
             }
         }
         .listStyle(.insetGrouped)
@@ -513,7 +504,7 @@ private struct DriveSessionContent: View {
     private func statRow(_ label: String, _ value: String, _ si: String) -> some View {
         LabeledContent(label) {
             HStack(spacing: 10) {
-                Text(si).font(.system(.caption2, design: .monospaced)).foregroundStyle(.tertiary)
+                Text(si).font(.system(.caption2, design: .monospaced)).foregroundStyle(.secondary)
                 Text(value).font(.system(.footnote, design: .monospaced)).foregroundStyle(.secondary)
             }
         }
@@ -611,11 +602,12 @@ func smoothElevationGlitches(_ alts: [Double],
 
 private struct FullscreenRouteView: View {
     let detail: DriveDetail
+    var trackColor: UIColor? = nil
     @State private var scrub = ScrubState()
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            ScrubbableRouteMap(detail: detail, scrub: scrub)
+            ScrubbableRouteMap(detail: detail, scrub: scrub, trackColor: trackColor)
 
             VStack(alignment: .leading, spacing: 6) {
                 if !detail.speedsKph.isEmpty {
@@ -686,16 +678,20 @@ private struct ScrubGForceReadout: View {
     let spacing: CGFloat
 
     var body: some View {
-        if let fraction = scrub.fraction, detail.rawFwd.count == detail.rawLat.count,
-           let fwd = DriveDetail.value(detail.rawFwd, at: fraction), let lat = DriveDetail.value(detail.rawLat, at: fraction) {
+        if detail.rawFwd.count == detail.rawLat.count, !detail.rawFwd.isEmpty {
+            // Always laid out, so the panel doesn't jump when a finger goes down.
+            let fraction = scrub.fraction ?? 0
+            let fwd = DriveDetail.value(detail.rawFwd, at: fraction) ?? 0, lat = DriveDetail.value(detail.rawLat, at: fraction) ?? 0
             HStack(spacing: spacing) {
-                Text(String(format: "%+.2f g", Double(fwd))).foregroundStyle(.blue)
-                Text("fwd").foregroundStyle(.tertiary)
-                Text("·").foregroundStyle(.quaternary)
-                Text(String(format: "%+.2f g", Double(lat))).foregroundStyle(.orange)
-                Text("lat").foregroundStyle(.tertiary)
+                Text(String(format: "%+.2f g", Double(fwd))).foregroundStyle(Color.accentColor)
+                Text("forward").foregroundStyle(.secondary)
+                Text("·").foregroundStyle(.tertiary)
+                Text(String(format: "%+.2f g", Double(lat))).foregroundStyle(.green)
+                Text("lateral").foregroundStyle(.secondary)
             }
             .font(.system(.caption2, design: .monospaced))
+            .opacity(scrub.fraction == nil ? 0 : 1)
+            .accessibilityHidden(scrub.fraction == nil)
         }
     }
 }
@@ -742,7 +738,7 @@ private struct SplitSessionSheet: View {
 
                 VStack(spacing: 16) {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Drag chart or use slider to set split point")
+                        Text("Drag to choose where to split")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         SplitPositionChart(series: detail.speedSeries, splitFraction: $splitFraction)
@@ -751,7 +747,7 @@ private struct SplitSessionSheet: View {
 
                     HStack(spacing: 0) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Label("Part A", systemImage: "1.circle.fill")
+                            Text("First drive")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Text(formatDuration(durationA))
@@ -764,7 +760,7 @@ private struct SplitSessionSheet: View {
                             .foregroundStyle(.tertiary)
                         Spacer()
                         VStack(alignment: .trailing, spacing: 2) {
-                            Label("Part B", systemImage: "2.circle.fill")
+                            Text("Second drive")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Text(formatDuration(durationB))
@@ -774,7 +770,8 @@ private struct SplitSessionSheet: View {
                     }
                     .padding(.horizontal, 24)
 
-                    Slider(value: $splitFraction, in: 0.02...0.98)
+                    Slider(value: $splitFraction, in: 0.02...0.98) { Text("Split point") }
+                        .accessibilityValue(formatDuration(durationA))
                         .padding(.horizontal, 20)
                 }
                 .padding(.top, 20)
@@ -867,6 +864,7 @@ private struct SeriesChart: View, Equatable {
         .chartYAxis(.hidden)
         .chartYScale(domain: series.yDomain)
         .chartXScale(domain: 0...series.xMax)
+        .clipped()
     }
 }
 
@@ -898,13 +896,6 @@ private struct SplitPositionChart: View {
                     RuleMark(x: .value("split", min(series.xMax, max(0, Int(splitFraction * Double(series.xMax))))))
                         .foregroundStyle(Color(.label).opacity(0.6))
                         .lineStyle(StrokeStyle(lineWidth: 2))
-                        .annotation(position: .top, spacing: 2) {
-                            Image(systemName: "scissors")
-                                .font(.system(size: 10, weight: .medium))
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 2)
-                                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 4))
-                        }
                 }
                 .chartXAxis(.hidden)
                 .chartYAxis(.hidden)

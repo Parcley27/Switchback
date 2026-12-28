@@ -18,11 +18,9 @@ struct NamedLocationsView: View {
     @Query(sort: \NamedLocation.name) private var locations: [NamedLocation]
     @State private var showingAdd = false
     @State private var editingLocation: NamedLocation?
-    /// Names of locations that existed when this screen appeared, so deletions can be detected.
-    @State private var knownNamesOnAppear: Set<String> = []
 
     // Bulk geocode state
-    @State private var showingRefreshOptions = false
+    @State private var confirmingRefreshAll = false
     @State private var geocodeTask: Task<Void, Never>? = nil
     @State private var geocodeProgress: (done: Int, total: Int)? = nil
 
@@ -34,9 +32,9 @@ struct NamedLocationsView: View {
                     HStack(spacing: 10) {
                         ProgressView()
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Refreshing place names…")
+                            Text("Finding place names…")
                                 .font(.subheadline.weight(.medium))
-                            Text("\(progress.done) of \(progress.total) drives")
+                            Text("\(progress.done) of \(progress.total) · Keep this screen open")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -57,7 +55,7 @@ struct NamedLocationsView: View {
                 ContentUnavailableView(
                     "No Named Locations",
                     systemImage: "mappin.and.ellipse",
-                    description: Text("Tap + to add places like Home or Work. Drives that start or end nearby will use the name automatically.")
+                    description: Text("Add places like Home or Work to name drives that start or end there.")
                 )
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
@@ -70,45 +68,38 @@ struct NamedLocationsView: View {
                             Text(loc.name)
                                 .font(.body)
                                 .foregroundStyle(Color(.label))
-                            Text(String(format: "%.5f, %.5f · %.0f m radius",
-                                        loc.latitude, loc.longitude, loc.radius))
+                            Text("\(formatDistance(loc.radius)) radius")
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Color(.secondaryLabel))
                         }
                         .padding(.vertical, 2)
                     }
                 }
                 .onDelete { indexSet in
+                    let names = Set(indexSet.map { locations[$0].name })
                     indexSet.forEach { modelContext.delete(locations[$0]) }
+                    library.applyPlaceNames(clearing: names)
                 }
             }
         }
         .navigationTitle("Named Locations")
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
-                Button { showingAdd = true } label: {
-                    Image(systemName: "plus")
-                }
+                Button("Add Location", systemImage: "plus") { showingAdd = true }
             }
             ToolbarItem(placement: .navigationBarTrailing) {
-                Button {
-                    showingRefreshOptions = true
-                } label: {
-                    Image(systemName: "arrow.clockwise")
+                Menu("Find Place Names", systemImage: "arrow.clockwise") {
+                    Button("Unnamed Drives") { startGeocode(forceAll: false) }
+                    Button("All Drives…") { confirmingRefreshAll = true }
                 }
                 .disabled(geocodeProgress != nil)
             }
         }
-        .confirmationDialog("Refresh Place Names", isPresented: $showingRefreshOptions) {
-            Button("Unlabeled Drives Only") {
-                startGeocode(forceAll: false)
-            }
-            Button("All Drives", role: .destructive) {
-                startGeocode(forceAll: true)
-            }
+        .alert("Replace All Place Names?", isPresented: $confirmingRefreshAll) {
+            Button("Replace", role: .destructive) { startGeocode(forceAll: true) }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Re-runs reverse geocoding using your current location. \"Unlabeled\" only processes drives that failed to get a name (e.g. recorded offline). \"All Drives\" overwrites existing names.")
+            Text("This includes names you typed yourself.")
         }
         .sheet(isPresented: $showingAdd) {
             NamedLocationFormView(existing: nil)
@@ -116,13 +107,7 @@ struct NamedLocationsView: View {
         .sheet(item: $editingLocation) { loc in
             NamedLocationFormView(existing: loc)
         }
-        .onAppear {
-            knownNamesOnAppear = Set(locations.map(\.name))
-        }
-        .onDisappear {
-            geocodeTask?.cancel()
-            DriveWrites.exclusively(propagateToAllSessions)
-        }
+        .onDisappear { geocodeTask?.cancel() }
     }
 
     // MARK: - Bulk geocode
@@ -179,35 +164,6 @@ struct NamedLocationsView: View {
         return name
     }
 
-    // MARK: - History propagation
-
-    /// Re-evaluates every stored session against the current named locations:
-    /// - Applies a named location name when the session's start/end coordinate falls within radius.
-    /// - Clears a name that came from a location that has since been deleted or moved away,
-    ///   letting the history card fall back to the date label.
-    private func propagateToAllSessions() {
-        // Names that existed before but are now gone (deleted or renamed).
-        let removedNames = knownNamesOnAppear.subtracting(locations.map(\.name))
-
-        func updated(_ current: String?, at coordinate: CLLocationCoordinate2D) -> String? {
-            if let name = locations.name(for: coordinate) { return name }
-            return current.flatMap { removedNames.contains($0) ? nil : $0 }
-        }
-
-        // Matching only needs the light endpoint columns; only drives whose name changes are opened.
-        var changed = false
-        for drive in library.drives {
-            guard let ends = library.endpoints(of: drive, in: modelContext) else { continue }
-            let start = updated(drive.startPlaceName, at: ends.start)
-            let end = updated(drive.endPlaceName, at: ends.end)
-            guard start != drive.startPlaceName || end != drive.endPlaceName,
-                  let session = library.session(drive.id, in: modelContext) else { continue }
-            session.startPlaceName = start
-            session.endPlaceName = end
-            changed = true
-        }
-        if changed { library.save(modelContext) }
-    }
 }
 
 // MARK: - Add / Edit form
@@ -219,12 +175,17 @@ struct NamedLocationFormView: View {
 
     let existing: NamedLocation?
     var initialCoordinate: CLLocationCoordinate2D? = nil
+    var initialName = ""
 
     @State private var name: String = ""
     @State private var allRoutes: [[CLLocationCoordinate2D]] = []
     @State private var radius: Double = 200
     @State private var radiusText: String = "200"
-    @State private var cameraPosition: MapCameraPosition = .automatic
+    @State private var maxRadius: Double = 2000
+    // Never .automatic: that frames the circle, which follows the camera, and the two chase each
+    // other until the app hangs.
+    @State private var cameraPosition = MapCameraPosition.region(MKCoordinateRegion(
+        center: CLLocationCoordinate2D(latitude: 45, longitude: -95), span: MKCoordinateSpan(latitudeDelta: 50, longitudeDelta: 50)))
     @State private var coordinate: CLLocationCoordinate2D = CLLocationCoordinate2D(latitude: 0, longitude: 0)
     @State private var hasCoordinate = false
 
@@ -264,13 +225,7 @@ struct NamedLocationFormView: View {
                     }
                     .listRowInsets(EdgeInsets(top: 8, leading: 8, bottom: 8, trailing: 8))
                 } header: {
-                    Text("Location - move map to adjust pin")
-                } footer: {
-                    if hasCoordinate {
-                        Text(String(format: "%.5f, %.5f", coordinate.latitude, coordinate.longitude))
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.tertiary)
-                    }
+                    Text("Move the map to place the pin")
                 }
 
                 Section {
@@ -294,31 +249,30 @@ struct NamedLocationFormView: View {
                         if radius >= 1000 {
                             Text(String(format: "= %.2f km", radius / 1000))
                                 .font(.caption2.monospaced())
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(.secondary)
                         }
-                        Slider(value: $radius, in: 50...10000, step: 50)
-                            .tint(.accentColor)
+                        Slider(value: $radius, in: 50...maxRadius, step: 50) { Text("Match radius") }
+                            .accessibilityValue(formatDistance(radius))
                             .onChange(of: radius) { radiusText = String(Int(radius)) }
                         HStack {
-                            Text("50 m").font(.caption2).foregroundStyle(.tertiary)
+                            Text("50 m").font(.caption2).foregroundStyle(.secondary)
                             Spacer()
-                            Text("10 km").font(.caption2).foregroundStyle(.tertiary)
+                            Text(formatDistance(maxRadius)).font(.caption2).foregroundStyle(.secondary)
                         }
                     }
                     .padding(.vertical, 4)
                 } footer: {
-                    Text("Type any value or use the slider. Drives that start or end within this distance use this name instead of the geocoded neighbourhood.")
+                    Text("Drives that start or end inside the circle use this name.")
                 }
             }
             .navigationTitle(existing == nil ? "Add Location" : "Edit Location")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
+                ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
                 }
-                ToolbarItem(placement: .navigationBarTrailing) {
+                ToolbarItem(placement: .confirmationAction) {
                     Button("Save", action: save)
-                        .fontWeight(.semibold)
                         .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || !hasCoordinate)
                 }
             }
@@ -331,6 +285,7 @@ struct NamedLocationFormView: View {
 
     private func commitRadiusText() {
         let parsed = Double(radiusText.trimmingCharacters(in: .whitespaces)) ?? radius
+        maxRadius = max(maxRadius, parsed)
         radius = max(50, parsed)
         radiusText = String(Int(radius))
     }
@@ -338,6 +293,7 @@ struct NamedLocationFormView: View {
     private func setupInitialState() {
         if let loc = existing {
             name = loc.name
+            maxRadius = max(maxRadius, loc.radius)
             radius = loc.radius
             radiusText = String(Int(loc.radius))
             let coord = CLLocationCoordinate2D(latitude: loc.latitude, longitude: loc.longitude)
@@ -348,7 +304,10 @@ struct NamedLocationFormView: View {
                 latitudinalMeters: max(loc.radius * 8, 800),
                 longitudinalMeters: max(loc.radius * 8, 800)
             ))
-        } else if let coord = initialCoordinate ?? CLLocationManager().location?.coordinate {
+            return
+        }
+        name = initialName
+        if let coord = initialCoordinate ?? CLLocationManager().location?.coordinate ?? library.drives.first(where: { $0.routePointCount > 0 })?.endCoordinate {
             coordinate = coord
             hasCoordinate = true
             cameraPosition = .region(MKCoordinateRegion(
@@ -369,6 +328,7 @@ struct NamedLocationFormView: View {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return }
 
+        let oldName = existing?.name
         if let loc = existing {
             loc.name = trimmed
             loc.latitude = coordinate.latitude
@@ -383,6 +343,7 @@ struct NamedLocationFormView: View {
                 radius: radius
             ))
         }
+        library.applyPlaceNames(clearing: Set([oldName].compactMap { $0 }))
         dismiss()
     }
 }

@@ -17,6 +17,12 @@ struct TrackingView: View {
     @AppStorage("ds.feltDirection") private var feltDirection: Bool = false
     @State private var sessionResult: SessionResult? = nil
     @EnvironmentObject private var recorder: SessionRecorder
+    /// Compact when the phone is on its side, e.g. in a car mount.
+    @Environment(\.verticalSizeClass) private var heightClass
+
+    private var isLandscape: Bool { heightClass == .compact }
+    /// Room for the page dots, which are drawn over the bottom of each page.
+    private var dotsHeight: CGFloat { isLandscape ? 28 : 40 }
 
     private var stats: SessionStats? { motion.sessionStats }
 
@@ -25,17 +31,26 @@ struct TrackingView: View {
             timerSpeedPage
             ggPage
             sessionStatsPage
-            headingPage
         }
         .background(Color(.systemBackground))
         .scrollContentBackground(.hidden)
         .tabViewStyle(.page(indexDisplayMode: .automatic))
         .indexViewStyle(.page(backgroundDisplayMode: .never))
-        .navigationTitle("Driving")
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+        .navigationTitle("Recording")
         .navigationBarTitleDisplayMode(.inline)
-        .safeAreaInset(edge: .bottom) {
+        .toolbarVisibility(isLandscape ? .hidden : .automatic, for: .navigationBar)
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                HStack(spacing: 6) {
+                    Image(systemName: "circle.fill").font(.caption2).foregroundStyle(.red).accessibilityHidden(true)
+                    Text("Recording").font(.headline)
+                }
+            }
+        }
+        .safeAreaBar(edge: .bottom) {
             Button(action: stopSession) {
-                Text("Stop & Save")
+                Label("Stop & Save", systemImage: "stop.fill")
                     .font(.headline)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 4)
@@ -46,7 +61,6 @@ struct TrackingView: View {
             .tint(.red)
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
-            .background(.regularMaterial)
         }
         .onAppear {
             UIPageControl.appearance().currentPageIndicatorTintColor = .label
@@ -66,103 +80,68 @@ struct TrackingView: View {
     // MARK: - Page 1: Timer + Speed
 
     private var timerSpeedPage: some View {
-        VStack(spacing: 0) {
-            Spacer()
-            VStack(spacing: 10) {
-                HStack(spacing: 6) {
-                    Circle().fill(Color.red).frame(width: 10, height: 10)
-                    Text("REC")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.red)
-                }
+        GeometryReader { geo in
+            let room = isLandscape ? geo.size.height - dotsHeight - 12 : min(geo.size.width - 60, geo.size.height - dotsHeight - 150)
+            let layout = isLandscape ? AnyLayout(HStackLayout(spacing: 24)) : AnyLayout(VStackLayout(spacing: 0))
+            layout {
+                Spacer(minLength: 0)
                 Text(stats.map { formatDuration($0.durationSeconds) } ?? "0:00")
                     .font(.system(size: 88, weight: .semibold, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(Color(.label))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.5)
+                    .padding(.horizontal, 20)
+                Spacer(minLength: 0)
+                Dial(value: max(0, location.speed * 3.6), max: 200, unit: "km/h", label: "speed",
+                     size: max(120, min(250, room)), zone: .accentColor, bigValue: true)
+                Spacer(minLength: 0)
             }
-            Spacer()
-            Dial(
-                value: max(0, location.speed * 3.6),
-                max: 200,
-                unit: "km/h",
-                label: "speed",
-                size: 250,
-                zone: .accentColor,
-                bigValue: true
-            )
-            Spacer()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.bottom, dotsHeight)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(.systemBackground))
     }
 
-    // MARK: - Page 2: G-G Diagram + Live & Peak
+    // MARK: - Page 2: G-force diagram and table
 
     private var ggPage: some View {
         GeometryReader { geo in
-            let diagramSize = min(geo.size.width - 32, geo.size.height * 0.48)
+            let side = isLandscape ? geo.size.height - dotsHeight - 8 : min(geo.size.width - 32, geo.size.height * 0.48)
+            let layout = isLandscape ? AnyLayout(HStackLayout(spacing: 16)) : AnyLayout(VStackLayout(spacing: 16))
             ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack {
-                        Text("g-g Diagram")
-                            .font(.subheadline.weight(.medium))
-                            .textCase(.uppercase)
-                            .foregroundStyle(.secondary)
-                            .tracking(0.3)
-                        Spacer()
-                        Text("live")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.tertiary)
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.top, 16)
-                    .padding(.bottom, 10)
-
-                    GGDiagram(
-                        points: ggTrail,
-                        gmax: 0.7,
-                        size: diagramSize,
-                        showTrail: true,
-                        current: ggCurrent,
-                        isFelt: feltDirection,
-                        hardThreshold: motion.hardThresholdG
-                    )
-                    .frame(maxWidth: .infinity)
-
-                    VStack(spacing: 0) {
-                        HStack(spacing: 0) {
-                            Text("Axis")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            Text("Live")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 104, alignment: .trailing)
-                            Text("Peak")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(Color.accentColor)
-                                .frame(width: 104, alignment: .trailing)
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-
-                        Divider()
-
-                        gTableRow("Forward",  liveValue: liveForwardStr,  peakValue: peakForwardStr)
-                        gTableRow("Lateral",  liveValue: liveLateralStr,  peakValue: peakLateralStr)
-                        gTableRow("Vertical", liveValue: liveVerticalStr, peakValue: peakVerticalStr)
-                        gTableRow("Net",      liveValue: liveNetStr,      peakValue: peakNetStr, isLast: true)
-                    }
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .padding(.horizontal, 20)
-                    .padding(.top, 16)
-                    .padding(.bottom, 20)
+                layout {
+                    GGDiagram(points: ggTrail, gmax: 0.7, size: max(120, side), showTrail: true, current: ggCurrent,
+                              isFelt: feltDirection, hardThreshold: motion.hardThresholdG)
+                    gTable
                 }
-                .frame(minHeight: geo.size.height)
+                .padding(.horizontal, 20)
+                .padding(.top, 8)
+                .frame(maxWidth: .infinity, minHeight: geo.size.height - dotsHeight)
             }
+            .scrollBounceBehavior(.basedOnSize)
+            .padding(.bottom, dotsHeight)
         }
         .background(Color(.systemBackground))
+    }
+
+    private var gTable: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Text("G-Force").foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+                Text("Live").foregroundStyle(.secondary).frame(minWidth: 96, alignment: .trailing)
+                Text("Peak").foregroundStyle(Color.accentColor).frame(minWidth: 96, alignment: .trailing)
+            }
+            .font(.subheadline.weight(.medium))
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+
+            Divider()
+
+            gTableRow("Forward",  liveValue: liveForwardStr,  peakValue: peakForwardStr)
+            gTableRow("Lateral",  liveValue: liveLateralStr,  peakValue: peakLateralStr)
+            gTableRow("Vertical", liveValue: liveVerticalStr, peakValue: peakVerticalStr)
+            gTableRow("Net",      liveValue: liveNetStr,      peakValue: peakNetStr, isLast: true)
+        }
+        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     // MARK: - Page 3: Session Stats
@@ -170,10 +149,7 @@ struct TrackingView: View {
     private var sessionStatsPage: some View {
         ScrollView {
             VStack(spacing: 16) {
-                LazyVGrid(
-                    columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 2),
-                    spacing: 10
-                ) {
+                StatGrid(columns: 2) {
                     StatCell(label: "Distance",    value: stats.map { formatDistance($0.totalDistanceM) } ?? "—",        cardBackground: Color(.secondarySystemBackground), valueSize: 28)
                     StatCell(label: "Moving time", value: stats.map { formatDuration($0.movingTimeSeconds) } ?? "—",     cardBackground: Color(.secondarySystemBackground), valueSize: 28)
                     StatCell(label: "Max speed",   value: stats.map { String(format: "%.0f km/h", $0.maxSpeedMps * 3.6) } ?? "—", cardBackground: Color(.secondarySystemBackground), valueSize: 28)
@@ -188,14 +164,11 @@ struct TrackingView: View {
                             .foregroundStyle(.secondary)
                             .tracking(0.3)
                         Spacer()
-                        Text(String(format: "threshold %.2f g", motion.hardThresholdG))
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.tertiary)
+                        Text(String(format: "over %.2f g", motion.hardThresholdG))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                    LazyVGrid(
-                        columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3),
-                        spacing: 10
-                    ) {
+                    StatGrid {
                         StatCell(label: "Accel",  value: "\(stats?.hardAccelCount ?? 0)",     accent: true, cardBackground: Color(.secondarySystemBackground), valueSize: 28)
                         StatCell(label: "Brake",  value: "\(stats?.hardBrakingCount ?? 0)",   accent: true, cardBackground: Color(.secondarySystemBackground), valueSize: 28)
                         StatCell(label: "Corner", value: "\(stats?.hardCorneringCount ?? 0)", accent: true, cardBackground: Color(.secondarySystemBackground), valueSize: 28)
@@ -203,22 +176,11 @@ struct TrackingView: View {
                 }
             }
             .padding(.horizontal, 20)
-            .padding(.vertical, 16)
+            .padding(.top, 16)
         }
+        .scrollBounceBehavior(.basedOnSize)
+        .padding(.bottom, dotsHeight)
         .background(Color(.systemBackground))
-    }
-
-    // MARK: - Page 4: Heading Debug
-
-    private var headingPage: some View {
-        List {
-            Section("Heading Source") {
-                LabeledContent("Mode",                value: headingMode)
-                LabeledContent("Base GPS / estimate", value: headingBaseEst)
-                LabeledContent("GPS age",             value: headingGpsAge)
-            }
-        }
-        .listStyle(.insetGrouped)
     }
 
     // MARK: - G Table Row
@@ -226,22 +188,26 @@ struct TrackingView: View {
     @ViewBuilder
     private func gTableRow(_ label: String, liveValue: String, peakValue: String, isLast: Bool = false) -> some View {
         VStack(spacing: 0) {
-            HStack(spacing: 0) {
+            HStack(spacing: 10) {
                 Text(label)
                     .font(.headline)
+                    .lineLimit(1).minimumScaleFactor(0.7)
                     .foregroundStyle(Color(.label))
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Text(liveValue)
                     .font(.system(.title3, design: .monospaced))
                     .foregroundStyle(.secondary)
-                    .frame(width: 104, alignment: .trailing)
+                    .lineLimit(1).minimumScaleFactor(0.6)
+                    .frame(minWidth: 96, alignment: .trailing)
                 Text(peakValue)
                     .font(.system(.title3, design: .monospaced))
                     .foregroundStyle(Color.accentColor)
-                    .frame(width: 104, alignment: .trailing)
+                    .lineLimit(1).minimumScaleFactor(0.6)
+                    .frame(minWidth: 96, alignment: .trailing)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 15)
+            .padding(.vertical, isLandscape ? 7 : 15)
+            .accessibilityElement(children: .combine)
             if !isLast {
                 Divider().padding(.leading, 16)
             }
@@ -284,7 +250,8 @@ struct TrackingView: View {
     }
 
     private var peakVerticalStr: String {
-        guard let s = stats else { return "—" }
+        // Not measured while bumps are ignored.
+        guard let s = stats, !motion.suppressVerticalEvents else { return "—" }
         return String(format: "%.2f g", max(s.peakUp, abs(s.peakDown)))
     }
 
@@ -303,32 +270,6 @@ struct TrackingView: View {
         guard let a = motion.displayAcceleration else { return nil }
         let s = feltDirection ? -1.0 : 1.0
         return GGPoint(lat: a.lateral * s, fwd: a.forward * s)
-    }
-
-    // MARK: - Heading helpers
-
-    private var headingMode: String {
-        switch motion.headingStatus {
-        case .noFix: return "No fix"
-        case .gpsFix: return "GPS direct"
-        case .propagated: return "Gyro-propagated"
-        }
-    }
-
-    private var headingBaseEst: String {
-        switch motion.headingStatus {
-        case .noFix: return "—"
-        case .gpsFix(let c, _, _): return String(format: "%.0f°", c)
-        case .propagated(let b, let cur, _): return String(format: "%.0f° / %.0f°", b, cur)
-        }
-    }
-
-    private var headingGpsAge: String {
-        switch motion.headingStatus {
-        case .noFix: return "—"
-        case .gpsFix: return "< 1.5 s"
-        case .propagated(_, _, let age): return String(format: "%.1f s", age)
-        }
     }
 
     // MARK: - Stop

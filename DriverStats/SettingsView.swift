@@ -17,336 +17,90 @@ struct SettingsView: View {
     @AppStorage("ds.mergeWindowMinutes") private var mergeWindowMinutes: Double = 15
     @AppStorage("ds.geoLabels") private var geoLabels: Bool = true
 
-    @Environment(\.openURL) var openURL
-
     @State private var showEraseConfirmation = false
-    @State private var showClearThumbnailConfirmation = false
-    @State private var showClearStatsConfirmation = false
+    @State private var showRestoreConfirmation = false
     @State private var thumbnailCacheSize: Int = 0
-    @State private var statsCacheSize: Int = 0
 
     var body: some View {
         List {
 
             // MARK: Recording
             Section("Recording") {
-                Toggle(isOn: $motion.suppressVerticalEvents) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Suppress road-surface spikes")
-                        Text("Bumps excluded from g-stats; still counted as surface events.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                .tint(.green)
-
-                Toggle(isOn: $motion.autoSmooth) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Auto-smooth acceleration")
-                        Text("Rolling average filters sensor spikes while preserving real events.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                .tint(.green)
-
+                toggle("Keep screen on", isOn: $keepScreenOn)
+                toggle("Ignore bumps", "Bumps are still counted, but don’t affect g-force stats.", isOn: $motion.suppressVerticalEvents)
+                toggle("Smooth readings", "Filters out sensor noise.", isOn: $motion.autoSmooth)
                 if motion.autoSmooth {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("Smooth window")
-                            Spacer()
-                            Text(String(format: "%.2f s", motion.autoSmoothWindowSeconds))
-                                .font(.system(.footnote, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        }
-                        Slider(value: $motion.autoSmoothWindowSeconds, in: 0.10...1.0, step: 0.05)
-                            .tint(.accentColor)
-                        HStack {
-                            Text("0.10 s · sensitive").font(.caption2).foregroundStyle(.tertiary)
-                            Spacer()
-                            Text("1.0 s · smooth").font(.caption2).foregroundStyle(.tertiary)
-                        }
-                    }
-                    .padding(.vertical, 4)
+                    slider("Smoothing", value: $motion.autoSmoothWindowSeconds, in: 0.10...1.0, step: 0.05,
+                           shown: String(format: "%.2f s", motion.autoSmoothWindowSeconds), low: "More detail", high: "Smoother")
                 }
-
-                Toggle(isOn: $keepScreenOn) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Keep screen on")
-                        Text("Prevents the display from sleeping during a recording session.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                .tint(.green)
-
-                Toggle(isOn: $storeRawData) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Store raw sensor data")
-                        Text("Saves 10 Hz pre-smoothing samples (~200 KB per 20-min drive) so stats can be recomputed when thresholds or smoothing change.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                .tint(.green)
+                toggle("Keep sensor data", "Lets past drives update when you change these settings. About 200 KB per 20 min.", isOn: $storeRawData)
             }
 
             // MARK: Detection Thresholds
             Section {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .top) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Hard event")
-                            Text("Acceleration, braking, or cornering above this value is counted as a hard event.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 12)
-                        Text(String(format: "%.2f g", motion.hardThresholdG))
-                            .font(.system(.headline, design: .monospaced))
-                            .foregroundStyle(Color.accentColor)
-                    }
-                    Slider(value: $motion.hardThresholdG, in: 0.15...0.60, step: 0.05)
-                        .tint(Color.accentColor)
-                    HStack {
-                        Text("0.15 g — lenient").font(.caption2).foregroundStyle(.tertiary)
-                        Spacer()
-                        Text("0.60 g — strict").font(.caption2).foregroundStyle(.tertiary)
-                    }
-                }
-                .padding(.vertical, 4)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .top) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Road surface")
-                            Text("Vertical spikes above this value are counted as bumps or potholes.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 12)
-                        Text(String(format: "%.2f g", motion.surfaceThresholdG))
-                            .font(.system(.headline, design: .monospaced))
-                            .foregroundStyle(Color.accentColor)
-                    }
-                    Slider(value: $motion.surfaceThresholdG, in: 0.20...0.80, step: 0.05)
-                        .tint(Color.accentColor)
-                    HStack {
-                        Text("0.20 g — lenient").font(.caption2).foregroundStyle(.tertiary)
-                        Spacer()
-                        Text("0.80 g — strict").font(.caption2).foregroundStyle(.tertiary)
-                    }
-                }
-                .padding(.vertical, 4)
+                slider("Hard event", "Counts acceleration, braking and cornering above this.",
+                       value: $motion.hardThresholdG, in: 0.15...0.60, step: 0.05,
+                       shown: String(format: "%.2f g", motion.hardThresholdG), low: "More events", high: "Fewer events")
+                slider("Bump", "Counts bumps and potholes above this.",
+                       value: $motion.surfaceThresholdG, in: 0.20...0.80, step: 0.05,
+                       shown: String(format: "%.2f g", motion.surfaceThresholdG), low: "More bumps", high: "Fewer bumps")
             } header: {
-                Text("Detection Thresholds")
+                Text("Detection")
             } footer: {
                 if library.recomputeState != .idle {
                     HStack(spacing: 6) {
-                        if library.recomputeState == .running {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Image(systemName: "arrow.triangle.2.circlepath")
-                                .font(.footnote)
-                        }
-                        Text(library.recomputeState == .running ? "Recomputing session history…" : "Changes apply in a moment…")
+                        ProgressView().controlSize(.mini)
+                        Text("Updating past drives…")
                     }
-                    .foregroundStyle(.secondary)
-                    .font(.footnote)
                 }
             }
 
-            // MARK: Sensors Display
-            Section("Sensors Display") {
-                Toggle(isOn: $feltDirection) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Felt direction")
-                        Text("Gravity level shows the force you feel rather than the car's motion. Braking feels like a forward push, so the dot moves forward.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                .tint(.green)
-            }
-
-            // MARK: Smoothness Score
-            Section("Smoothness Score") {
-                Toggle(isOn: $showDrivingScore) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Show smoothness score")
-                        Text("A 0–100 score for each drive. Deducts for hard events per minute of moving time (up to −20/min), sustained g-force (up to −30), and peak jerk (up to −8).")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                .tint(.green)
+            // MARK: Display
+            Section("Display") {
+                toggle("Show smoothness score", "0–100 per drive. Hard events, high g-force and jerk lower it.", isOn: $showDrivingScore)
+                toggle("Show place names", "Turn off to show date and time.", isOn: $geoLabels)
+                toggle("Show force you feel", "Braking moves the dot forward, as your body does.", isOn: $feltDirection)
             }
 
             // MARK: History
             Section("History") {
                 NavigationLink(destination: NamedLocationsView()) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Named Locations")
-                        Text("Tag recurring places like Home or Work — drives that start or end nearby use the name automatically.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
+                    label("Named Locations", "Name places like Home or Work.")
                 }
-
-                Toggle(isOn: $geoLabels) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Show location names")
-                        Text("Labels drives with neighborhood names (e.g. Brookswood → Creekside). Turn off to show date and time instead.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                .tint(.green)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .top) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Merge window")
-                            Text("Two drives must end and begin within this time to be merge-eligible.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 12)
-                        Text(String(format: "%.0f min", mergeWindowMinutes))
-                            .font(.system(.headline, design: .monospaced))
-                            .foregroundStyle(Color.accentColor)
-                    }
-                    Slider(value: $mergeWindowMinutes, in: 5...60, step: 5)
-                        .tint(Color.accentColor)
-                    HStack {
-                        Text("5 min").font(.caption2).foregroundStyle(.tertiary)
-                        Spacer()
-                        Text("60 min").font(.caption2).foregroundStyle(.tertiary)
-                    }
-                }
-                .padding(.vertical, 4)
+                slider("Merge gap", "Longest break between drives you can merge.",
+                       value: $mergeWindowMinutes, in: 5...60, step: 5,
+                       shown: String(format: "%.0f min", mergeWindowMinutes), low: "5 min", high: "60 min")
             }
-            
-            Section("App Information") {
-                
-                Button() {
-                    openURL(URL(string: "https://pierceoxley.ca/")!)
-                    
-                } label: {
-                    HStack {
-                        Text("Developer Website")
-                        Spacer()
-                        ZStack {
-                            Image(systemName: "person.circle")
-                            
-                            Text("📅")
-                                .opacity(0)
-                            
-                        }
-                        
-                    }
-                }
-                Button() {
-                    openURL(URL(string: "https://github.com/Parcley27/Timely")!)
-                    
-                } label: {
-                    HStack {
-                        Text("Switchback Github")
-                        Spacer()
-                        ZStack {
-                            Image(systemName: "arrow.up.forward.app")
-                            
-                            Text("📅")
-                                .opacity(0)
-                            
-                        }
-                        
-                    }
-                }
-                
-                Text("Version")
-                    .badge("Beta v0.1 - Build 1 (29)")
-                
-            }
-            
+
             // MARK: Test Data
             if TestDrives.isInstalled {
                 Section("Test Data") {
-                    Toggle(isOn: Bindable(library).showTestDrives) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Show test drives")
-                            Text("Made-up drives stored only on this device. Turn off to leave them out of History, the map, and statistics.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                    .tint(.green)
+                    toggle("Show test drives", "Made-up drives, only on this device.", isOn: Bindable(library).showTestDrives)
                 }
             }
 
-            // MARK: Storage
-            Section("Storage") {
+            // MARK: Storage & reset
+            Section("Storage & Reset") {
                 Button {
-                    showClearThumbnailConfirmation = true
+                    RouteSnapshotCache.shared.clearAll()
+                    thumbnailCacheSize = 0
                 } label: {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Clear Thumbnail Cache")
-                            if thumbnailCacheSize > 0 {
-                                Text(thumbnailCacheSize.formattedBytes)
-                                    .font(.caption).foregroundStyle(.secondary)
-                            } else {
-                                Text("Map preview images for all drives")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                        Spacer()
-                        Image(systemName: "photo.on.rectangle.angled")
-                    }
+                    LabeledContent("Clear Map Previews", value: thumbnailCacheSize.formattedBytes)
                 }
-                .foregroundStyle(Color(.label))
+                .disabled(thumbnailCacheSize == 0)
 
-                Button {
-                    showClearStatsConfirmation = true
-                } label: {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Clear Stats Cache")
-                            if statsCacheSize > 0 {
-                                Text(statsCacheSize.formattedBytes)
-                                    .font(.caption).foregroundStyle(.secondary)
-                            } else {
-                                Text("Precomputed aggregate statistics")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                        Spacer()
-                        Image(systemName: "chart.bar")
-                    }
-                }
-                .foregroundStyle(Color(.label))
+                Button("Restore Default Settings") { showRestoreConfirmation = true }
+                Button("Erase All Drives", role: .destructive) { showEraseConfirmation = true }
             }
             .onAppear {
                 Task { thumbnailCacheSize = await Task.detached { RouteSnapshotCache.shared.diskSizeBytes }.value }
-                statsCacheSize = StatsCache.diskSizeBytes
             }
 
-            // MARK: Danger Zone
-            Section("Danger Zone") {
-                Button {
-                    motion.hardThresholdG          = 0.30
-                    motion.surfaceThresholdG       = 0.40
-                    motion.autoSmoothWindowSeconds = 0.50
-                    motion.autoSmooth              = true
-                    motion.suppressVerticalEvents  = true
-                    keepScreenOn           = false
-                    mergeWindowMinutes     = 15
-                } label: {
-                    HStack {
-                        Text("Restore Defaults")
-                        Spacer()
-                        Image(systemName: "arrow.counterclockwise")
-                    }
-                }
-                .foregroundStyle(Color(.label))
-
-                Button(role: .destructive) {
-                    showEraseConfirmation = true
-                } label: {
-                    HStack {
-                        Text("Erase All Drives")
-                        Spacer()
-                        Image(systemName: "trash")
-                    }
-                }
+            // MARK: About
+            Section("About") {
+                Link(destination: URL(string: "https://pierceoxley.ca/")!) { Label("Developer", systemImage: "person.circle") }
+                Link(destination: URL(string: "https://github.com/Parcley27/Switchback")!) { Label("GitHub", systemImage: "arrow.up.forward.app") }
+                LabeledContent("Version", value: appVersion)
             }
         }
         .listStyle(.insetGrouped)
@@ -356,26 +110,70 @@ struct SettingsView: View {
             Button("Erase All", role: .destructive, action: eraseAllDrives)
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This permanently deletes all recorded sessions. This cannot be undone.")
+            Text("Deletes every drive, including any copies in iCloud. This can’t be undone.")
         }
-        .alert("Clear Thumbnail Cache?", isPresented: $showClearThumbnailConfirmation) {
-            Button("Clear", role: .destructive) {
-                RouteSnapshotCache.shared.clearAll()
-                thumbnailCacheSize = 0
-            }
+        .alert("Restore Default Settings?", isPresented: $showRestoreConfirmation) {
+            Button("Restore", role: .destructive, action: restoreDefaults)
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Map preview images will be regenerated the next time you view your drives.")
+            Text("Your drives and named places stay.")
         }
-        .alert("Clear Stats Cache?", isPresented: $showClearStatsConfirmation) {
-            Button("Clear", role: .destructive) {
-                StatsCache.clear()
-                statsCacheSize = 0
+    }
+
+    // MARK: - Rows
+
+    private func label(_ title: String, _ detail: String?) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+            if let detail { Text(detail).font(.caption).foregroundStyle(.secondary) }
+        }
+    }
+
+    private func toggle(_ title: String, _ detail: String? = nil, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) { label(title, detail) }.tint(.green)
+    }
+
+    private func slider(_ title: String, _ detail: String? = nil, value: Binding<Double>, in range: ClosedRange<Double>, step: Double,
+                        shown: String, low: String, high: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top) {
+                label(title, detail)
+                Spacer(minLength: 12)
+                Text(shown)
+                    .font(.system(.headline, design: .monospaced))
+                    .foregroundStyle(Color.accentColor)
             }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Aggregate statistics will be recomputed the next time you open your drive history.")
+            Slider(value: value, in: range, step: step) { Text(title) }
+                .accessibilityValue(shown)
+            HStack {
+                Text(low)
+                Spacer()
+                Text(high)
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .accessibilityHidden(true)
         }
+        .padding(.vertical, 4)
+    }
+
+    private var appVersion: String {
+        let info = Bundle.main.infoDictionary
+        return "Beta \(info?["CFBundleShortVersionString"] as? String ?? "") (\(info?["CFBundleVersion"] as? String ?? ""))"
+    }
+
+    private func restoreDefaults() {
+        motion.hardThresholdG          = 0.30
+        motion.surfaceThresholdG       = 0.40
+        motion.autoSmoothWindowSeconds = 0.50
+        motion.autoSmooth              = true
+        motion.suppressVerticalEvents  = true
+        keepScreenOn       = false
+        storeRawData       = true
+        showDrivingScore   = true
+        geoLabels          = true
+        feltDirection      = false
+        mergeWindowMinutes = 15
     }
 
     private var analysisSettings: AnalysisSettings {

@@ -37,7 +37,7 @@ private struct LiveSensorsList: View {
                     HStack(spacing: 10) {
                         Image(systemName: "location.slash.fill")
                             .foregroundStyle(.orange)
-                        Text("GPS motion required for accurate sensor data")
+                        Text("Start driving for accurate readings")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
@@ -45,7 +45,7 @@ private struct LiveSensorsList: View {
                 }
             }
 
-            Section("Gravity Level") {
+            Section("G-Force") {
                 VStack(spacing: 18) {
                     GravityBubble(
                         forward: fwdValue,
@@ -60,7 +60,7 @@ private struct LiveSensorsList: View {
                         BarMeter(label: "Longitudinal", value: fwdValue, max: 0.6,
                                  display: barDisplay(fwdValue), color: .accentColor, bidirectional: true)
                         BarMeter(label: "Vertical", value: vertValue, max: 0.6,
-                                 display: barDisplay(vertValue), color: .orange, bidirectional: true)
+                                 display: barDisplay(vertValue), color: .purple, bidirectional: true)
                     }
                 }
                 .frame(maxWidth: .infinity)
@@ -69,29 +69,26 @@ private struct LiveSensorsList: View {
             }
 
             Section {
-                AccelStrip(title: feltDirection ? "Longitudinal · push fwd + / push back −" : "Longitudinal · fwd + / brake −",
+                AccelStrip(title: feltDirection ? "Pushed forward / back" : "Forward / brake",
                            samples: motion.recentSamples, value: \.forward,
                            color: .accentColor, scale: feltDirection ? -1.0 : 1.0)
-                AccelStrip(title: feltDirection ? "Lateral · push left + / push right −" : "Lateral · right + / left −",
+                AccelStrip(title: feltDirection ? "Pushed left / right" : "Right / left",
                            samples: motion.recentSamples, value: \.lateral,
                            color: .green, scale: feltDirection ? -1.0 : 1.0)
-                AccelStrip(title: "Vertical · bump + / dip −",
+                AccelStrip(title: "Up / down",
                            samples: motion.recentSamples, value: \.vertical,
-                           color: .orange)
+                           color: .purple)
             } header: {
                 HStack {
-                    Text("Acceleration Channels")
+                    Text("Acceleration")
                     Spacer()
-                    Text("rolling 15 s").font(.caption2.monospaced()).foregroundStyle(.tertiary)
+                    Text("last 15 s").font(.caption2).foregroundStyle(.secondary)
                 }
                 .textCase(nil)
             }
 
-            Section("Raw Readout") {
-                LabeledContent("Sample rate", value: "50 Hz")
-                LabeledContent("Buffer", value: "\(motion.recentSamples.count) / 300")
-                LabeledContent("Stability", value: motion.isStable ? "Stable" : "Unstable")
-                LabeledContent("Heading status", value: headingText)
+            Section {
+                LabeledContent("Heading", value: headingText)
             }
         }
         .listStyle(.insetGrouped)
@@ -115,8 +112,8 @@ private struct LiveSensorsList: View {
     private var headingText: String {
         switch motion.headingStatus {
         case .noFix: return "No fix"
-        case .gpsFix(let c, _, _): return String(format: "GPS fix · %.0f°", c)
-        case .propagated(_, let cur, _): return String(format: "Gyro · %.0f°", cur)
+        case .gpsFix(let c, _, _): return String(format: "%.0f° · GPS", c)
+        case .propagated(_, let cur, _): return String(format: "%.0f° · estimated", cur)
         }
     }
 }
